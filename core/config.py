@@ -63,6 +63,29 @@ class Tunable:
     # 正常回复路径
     reply_cooldown_seconds: float = 60.0
     reply_queue_delay: float = 30.0
+    """**已废弃**：低意愿不再制造固定延迟（见 ``reply_min_gap_jitter_seconds``）。
+
+    字段留着只为旧 ``handfeel-v1.json`` 还能原样载入；运行时没有任何代码读它。
+    """
+    reply_min_gap_jitter_seconds: float = 0.0
+    """「别秒答」的随机小延迟上限（秒，0 = 不延迟，默认 0）。
+
+    意愿低只影响「回不回 / 回多短」，不制造固定等待。真想要一点喘气感，
+    就把这里调到 1~3：每次放行前随机等 ``0 ~ 这个值``。``directed``（叫到她的）不生效。
+    """
+    stale_message_seconds: float = 15.0
+    """排队放行前允许消息「放老」多久（秒，0 = 不检查）。
+
+    等完之后消息已经超过这个年龄：同一会话期间又来了新消息就丢弃这次放行，
+    没人接着说话时仍旧注入——晚到的回复也比没有强。
+    """
+    reply_delay_max_seconds: float = 90.0
+    """一次延迟放行的上限（秒），0 = 不限。
+
+    排队延迟和「两次开口的最小间隔」是取较大值，而交付时刻又会被记成
+    「下次能开口的时间」再叠加一次——没有上限时，一条条消息顶下来能把一句
+    回复推到几分钟之后（见 ``_cooldown_wait``）。夹住它，最坏也就是这么久。
+    """
     # 路径开关
     proactive_enabled: bool = True
     # 意愿来源
@@ -101,6 +124,13 @@ class Tunable:
             breaker_long_window=_clamp(self.breaker_long_window, 60.0, 604800.0, 86400.0),
             reply_cooldown_seconds=_clamp(self.reply_cooldown_seconds, 0.0, 3600.0, 60.0),
             reply_queue_delay=_clamp(self.reply_queue_delay, 0.0, 3600.0, 30.0),
+            reply_min_gap_jitter_seconds=_clamp(
+                self.reply_min_gap_jitter_seconds, 0.0, 5.0, 0.0
+            ),
+            stale_message_seconds=_clamp(self.stale_message_seconds, 0.0, 3600.0, 15.0),
+            reply_delay_max_seconds=_clamp(
+                self.reply_delay_max_seconds, 0.0, 3600.0, 90.0
+            ),
             proactive_enabled=bool(self.proactive_enabled),
             willingness_default=_clamp(self.willingness_default, 0.0, 1.0, 0.55),
             vm_timeout=_clamp(self.vm_timeout, 0.05, 10.0, 0.5),
@@ -130,6 +160,8 @@ class Settings:
     noise_words: list[str] = None  # type: ignore[assignment]
     min_length: int = 2
     context_len: int = 10
+    use_virtual_world_context: bool = True
+    context_timeout: float = 0.5
     enable_batch: bool = True
     batch_size: int = 5
     batch_interval: float = 30.0
@@ -142,13 +174,20 @@ class Settings:
     enable_cache: bool = True
     cache_ttl: float = 300.0
     cache_cap: int = 2000
+    # 群里裸发图片（不 @她、不引用她）时的策略，各档语义见 main.py 的图片策略闸门
+    image_policy: str = "after_her_turn"
+    image_after_her_turn_seconds: float = 300.0
+    """「她刚说过话」的时间窗（秒）：快照里必须有一条确认过的 bot 行落在这个窗内。"""
+    image_pass_cooldown_seconds: float = 300.0
+    """同一会话两次放行之间的最小间隔（秒）。"""
+    image_pass_max_per_hour: int = 12
+    """同一会话每小时最多放行几次（0 = 一次都不放行）。"""
     json_mode: bool = True
     temperature: float = 0.1
     max_tokens: int = 120
     concurrency: int = 4
     judge_timeout: float = 30.0
     debug: bool = False
-    passthrough: bool = False
     web_enabled: bool = True
     data_dir: str = ""
 
@@ -167,6 +206,13 @@ class Settings:
         )
         self.alias_policy = (
             self.alias_policy if self.alias_policy in ("judge", "direct") else "judge"
+        )
+        # 认不出来的图片策略一律按 off：宁可少放行，也不要因为写错一个词
+        # 把范围里的裸图全放进来
+        self.image_policy = (
+            self.image_policy
+            if self.image_policy in ("off", "after_her_turn", "reply_or_at", "direct", "judge")
+            else "off"
         )
 
 
@@ -220,6 +266,8 @@ def settings_from_config(config: Any, *, data_dir: str = "") -> Settings:
         noise_words=cfg_list(config, "noise_words", ["打卡", "签到", "冒泡", "收到", "顶", "+1"]),
         min_length=max(0, cfg_int(config, "min_length", 2)),
         context_len=max(0, cfg_int(config, "context_len", 10)),
+        use_virtual_world_context=cfg_bool(config, "use_virtual_world_context", True),
+        context_timeout=max(0.05, cfg_num(config, "context_timeout", 0.5)),
         enable_batch=cfg_bool(config, "enable_batch", True),
         batch_size=max(1, cfg_int(config, "batch_size", 5)),
         batch_interval=max(1.0, cfg_num(config, "batch_interval", 30)),
@@ -235,10 +283,13 @@ def settings_from_config(config: Any, *, data_dir: str = "") -> Settings:
         json_mode=cfg_bool(config, "json_mode", True),
         temperature=cfg_num(config, "temperature", 0.1),
         max_tokens=max(16, cfg_int(config, "max_tokens", 120)),
+        image_policy=cfg_str(config, "image_policy", "after_her_turn").strip().lower() or "off",
+        image_after_her_turn_seconds=max(0.0, cfg_num(config, "image_after_her_turn_seconds", 300)),
+        image_pass_cooldown_seconds=max(0.0, cfg_num(config, "image_pass_cooldown_seconds", 300)),
+        image_pass_max_per_hour=max(0, cfg_int(config, "image_pass_max_per_hour", 12)),
         concurrency=max(1, cfg_int(config, "concurrency", 4)),
         judge_timeout=max(1.0, cfg_num(config, "judge_timeout", 30)),
         debug=cfg_bool(config, "debug", False),
-        passthrough=cfg_bool(config, "passthrough", False),
         web_enabled=cfg_bool(config, "web_enabled", True),
         data_dir=data_dir,
     )

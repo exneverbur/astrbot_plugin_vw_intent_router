@@ -1,4 +1,48 @@
+# ---------------- Python ----------------
 __pycache__/
-.idea/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# ---------------- 本地数据与运行产物 ----------------
+data/
 graphflow-out/
+.graphflow/
 .graphflow-cache/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.log
+
+# ---------------- 临时文件与备份 ----------------
+_tmp*
+.tmp*
+*.bak
+*.orig
+*.rej
+.vwprobe/
+.vwtest/
+
+# ---------------- 编辑器 / 系统 ----------------
+.idea/
+.vscode/
+.claude/
+.trae/
+.DS_Store
+Thumbs.db
+
+# ---------------- 注意 ----------------
+.astrbot-plugin/*
+!.astrbot-plugin/i18n/
+!.astrbot-plugin/i18n/*.json
+
+# ---------------- 不上传的目录（只留本地）----------------
+docs/
+tests/
+tools/

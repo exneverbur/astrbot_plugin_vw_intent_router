@@ -1,4 +1,4 @@
-"""智能意图路由（v2）：判断群里的消息值不值得让主人格开口。
+"""智能意图路由（v3）：判断群里的消息值不值得让主人格开口。
 
 分三层，各管各的：
 
@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hashlib
 import json
 import os
 import random
@@ -49,15 +50,18 @@ from .core.config import (
     cfg_str,
     settings_from_config,
 )
+from .core.presets import EffectiveStore, WAIT_FIELDS, describe, expand, validate
 from .core.decision import (
     BLOCKED,
     IGNORE,
     PROACTIVE,
     REPLY,
     SAFETY,
+    Density,
     Verdict,
     decide_proactive,
     decide_reply,
+    density_penalty,
 )
 from .core.judge import JudgeCache, JudgePrompt, cache_key, parse_judge_output
 from .core.provider import MODE_AUTO, WillingnessProvider
@@ -66,11 +70,19 @@ from .core.safety import SafetyLayer
 from .core.stats import build_report
 from .core.storage import Storage
 from .core.textutil import clean_text, clip, is_noise
+from .core.conversation_context import ConversationContext, ContextMessage
+from .core.context_provider import ContextProvider
+from .core.host_history import recover_host_history
 
 PLUGIN_NAME = "astrbot_plugin_vw_intent_router"
+# 改名（v2.6）之前用的名字：只为了把老数据目录搬过来，别的地方一律用新名字
 LEGACY_PLUGIN_NAMES = ("astrbot_plugin_intent_router",)
-# 比默认 0 高：先于普通插件看到消息，才能决定要不要拦下来
-HANDLER_PRIORITY = 100
+# 比默认 0 **低**：宿主按优先级从大到小跑 handler，而 `stop_event()` 会让后面所有
+# handler 直接不执行（`pipeline/process_stage/method/star_request.py` 的 break）。
+# 消息本来就不是 @ 她 / 唤醒词时，宿主自己的 LLM 阶段也不会叫主人格，所以路由拦下
+# 它们唯一的效果就是「默认优先级的插件（含宿主内置的群聊上下文，优先级 0）也看不见
+# 这条消息」。排在默认优先级之后：判断照做，别的插件照样能看到原消息。
+HANDLER_PRIORITY = -10
 # 比 VM 的 -100 高，这样"主动插嘴"的约束会追加在它那段世界认知之后
 LLM_HOOK_PRIORITY = 90
 REINJECT_EXTRA = "intent_router_reinject"
@@ -88,10 +100,26 @@ NO_AT_EXTRA = "intent_router_no_at"
 DATA_DIR_ENV = "INTENT_ROUTER_DATA_DIR"
 # 合并放行时，最多把同一批里更早的几句折成背景带上（最新的那几条）
 BURST_LEAD_LINES = 6
+# 被吞掉的消息不在她自己的对话历史里（见 _context_bridge）：下一次请求最多补几条、
+# 总共多少字符的现场。有界是硬要求——这段每次请求都会进系统提示词。
+CONTEXT_BRIDGE_LIMIT = 12
+CONTEXT_BRIDGE_CHARS = 1200
+# 内存里最多记着多少个「路由真正管着的会话」（超了丢最久没消息的那个）
+CONTEXT_BRIDGE_TRACKED_SESSIONS = 200
 # 「她在等群友拿主意」时问虚拟世界要多久、多久问一次：
 # 问得太勤会跟着每条消息跑一次调用，问得太稀会错过那两三分钟的窗口
 HELP_ASK_TIMEOUT = 0.4
 HELP_ASK_CACHE_SECONDS = 4.0
+
+# 群里裸发图片（不 @她、不引用她）：判断链路只认文本，放它进判断时喂这句占位正文。
+# 一律不读图、不看像素——"这条里有没有图片组件"就是全部依据。
+IMAGE_PLACEHOLDER_TEXT = "（对方只发了一张图片，没有文字）"
+# 图片放行策略的合法取值；认不出来的按 off（见 Settings.__post_init__ 与 _image_policy）
+IMAGE_POLICIES = ("off", "after_her_turn", "reply_or_at", "direct", "judge")
+# 冷却与每小时上限共用的观察窗口（秒）：只保留最近一小时的放行时刻
+IMAGE_PASS_WINDOW = 3600.0
+# 内存里最多跟踪多少个会话的图片放行记录（超了丢最久没放行的那个）
+IMAGE_PASS_TRACKED_SESSIONS = 200
 
 PROACTIVE_HINT = (
     "\n\n【这一条是偶尔插一句】\n"
@@ -146,7 +174,7 @@ def _resolve_data_dir(plugin_dir: str) -> str:
     PLUGIN_NAME,
     "exneverbur",
     "智能意图路由：判断群里的消息值不值得让主人格开口回复",
-    "v2.5",
+    "v2.8",
 )
 class IntentRouterPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig) -> None:
@@ -156,6 +184,10 @@ class IntentRouterPlugin(Star):
         self.settings = settings_from_config(config, data_dir=self.data_dir)
         self.overrides = OverrideStore(Path(self.data_dir) / "overrides.json")
         self.tunable: Tunable = self.overrides.load()
+        self.effective_store = EffectiveStore(Path(self.data_dir) / "handfeel-v1.json", self.overrides.path)
+        self.settings, self.tunable = self.effective_store.load(self.settings, self.tunable)
+        if self.effective_store.load_error:
+            logger.warning("intent_router: 手感配置损坏，保留原文件并回退旧配置：%s", self.effective_store.load_error)
         self.runtime = RuntimeStore(
             Path(self.data_dir) / "runtime.json",
             {"enable": bool(self.settings.enable)},
@@ -186,12 +218,24 @@ class IntentRouterPlugin(Star):
         self._buffers: dict[str, deque] = {}
         self._buffer_lock = asyncio.Lock()
         self._history: dict[str, deque] = {}
+        # 路由真正管着的会话（「被吞掉的消息」只可能发生在这些会话里），值 = 最后见到消息的时刻
+        self._routed_sessions: dict[str, float] = {}
+        # 每个会话上一次请求时她已经看到的位置：D4 的背景缺口从这之后算起（见 _context_bridge）
+        self._bridge_mark: dict[str, float] = {}
+        self.conversation_context = ConversationContext()
+        self.context_provider = ContextProvider(self.conversation_context, lambda: self._virtual_world_plugin())
+        self._host_recovery: dict[str, dict[str, Any]] = {}
+        self._seen_context_events: dict[str, float] = {}
+        self._speech_operations: set[str] = set()
         self._deadlines: dict[str, float] = {}
         # 每个会话上一次「真的开口」的时刻（含排队延迟），用来算最小间隔
         self._last_release: dict[str, float] = {}
         # 「她正在等群友拿主意」的窗口（虚拟世界告诉我们），以及问它的结果缓存
         self._help_cache: dict[str, tuple[float, float]] = {}
         self._help_until: dict[str, float] = {}
+        # 图片策略：每个会话最近一小时的放行时刻。这是一道"别被图刷屏"的软闸门，
+        # 只留在内存里——重启后窗口重置（可接受），不为它新建数据库表。
+        self._image_pass_times: dict[str, list[float]] = {}
         self._judge_semaphore = asyncio.Semaphore(self.settings.concurrency)
         self._flush_task: Optional[asyncio.Task] = None
         # 每个群派出去的刷新任务（只为 terminate 时一起收掉），以及正在刷新的会话名
@@ -208,6 +252,7 @@ class IntentRouterPlugin(Star):
             "released": 0,
             "help_released": 0,
             "delayed": 0,
+            "delay_clamped": 0,
             "merged": 0,
             "blocked": 0,
             "proactive": 0,
@@ -215,7 +260,10 @@ class IntentRouterPlugin(Star):
             "safety_flagged": 0,
             "judge_failed": 0,
             "judge_timeout": 0,
+            "judge_queue_timeout": 0,
             "dropped_stale": 0,
+            "stale_dropped": 0,
+            "stale_injected": 0,
             "dropped_overflow": 0,
             "reinject_failed": 0,
             "prompt_tokens": 0,
@@ -305,19 +353,42 @@ class IntentRouterPlugin(Star):
         而"她说了话"这件事本身就是密度惩罚最需要的信号。
         """
 
+        # Host hook marks an attempted send, including failures; do not record it as
+        # confirmed context. Cooperative receipt registration owns speech accounting.
         try:
-            self.registry.record_speech(event.unified_msg_origin)
+            event.set_extra("intent_router_send_capture", "attempted/unknown")
         except Exception as exc:
-            logger.debug(f"intent_router: 记录发言失败：{exc}")
+            logger.debug(f"intent_router: 记录发送尝试失败：{exc}")
+
+    def record_sent_context(self, session_id: str, *, send_operation_id: str, text: str, segment_id: str = "0", message_id: str = "", delivery: str = "accepted", sender_id: str = "", sender_name: str = "机器人", occurred_at: float | None = None) -> bool:
+        operation = f"{send_operation_id}:{segment_id}"
+        added = self.conversation_context.record(ContextMessage(event_id=f"send:{operation}", origin_session_id=str(session_id), text=str(text), message_id=message_id, sender_id=sender_id, sender_name=sender_name, is_bot=True, occurred_at=time.time() if occurred_at is None else occurred_at, capture_source="cooperative_send", delivery=delivery, send_operation_id=operation))
+        if added and operation not in self._speech_operations:
+            self._speech_operations.add(operation)
+            self.registry.record_speech(str(session_id))
+        return added
+
+    @staticmethod
+    def _context_event_id(event: Any) -> str:
+        existing = str(event.get_extra("vw_context_event_id", "") or "")
+        if existing:
+            return existing
+        mid = str(getattr(getattr(event, "message_obj", None), "message_id", "") or "")
+        identity = f"{event.unified_msg_origin}:message:{mid}" if mid else f"request:{uuid.uuid4().hex}"
+        event.set_extra("vw_context_event_id", identity)
+        return identity
 
     @filter.on_llm_request(priority=LLM_HOOK_PRIORITY)
     async def on_llm_request(self, event: AstrMessageEvent, req: Any) -> None:
-        """给主人格补两样东西：主动插嘴的约束；以及被顶掉的那段批量背景。
+        """给主人格补三样东西：主动插嘴的约束、被顶掉的那段批量背景、以及她没看到的现场。
 
-        背景这一段只在"虚拟世界正在照看这个会话"时才有（见 :meth:`_burst_background`）：
+        批量背景这一段只在"虚拟世界正在照看这个会话"时才有（见 :meth:`_burst_background`）：
         那种情况下 ``_burst_lead`` 为了不重复而放弃了往正文里拼更早的几句，
         如果那几句里有人正是在叫她，她就永远不知道自己被叫了——所以改成从
         系统提示词这条不冲突的路补上。
+
+        现场那一段见 :meth:`_context_bridge`：被路由吞掉的消息不在她的会话历史里，
+        不补的话她下一轮接不上话。
         """
 
         parts: list[str] = []
@@ -327,10 +398,80 @@ class IntentRouterPlugin(Star):
             background = str(event.get_extra(BACKGROUND_EXTRA) or "")
             if background:
                 parts.append(background)
+            parts.append(self._context_bridge(event))
             if parts:
-                req.system_prompt = (getattr(req, "system_prompt", "") or "") + "".join(parts)
+                req.system_prompt = (getattr(req, "system_prompt", "") or "") + "".join(
+                    part for part in parts if part
+                )
         except Exception as exc:
             logger.debug(f"intent_router: 注入提示词失败：{exc}")
+
+    def _context_bridge(self, event: AstrMessageEvent) -> str:
+        """把「她这一轮没看到的那些话」折成一段背景（D4）。
+
+        被 ``stop_event()`` 拦下的消息不会产生 LLM 请求，也就不会在宿主的会话历史里
+        留下 turn；等她下一次被叫到时（有人 @ 她、或者路由放行了一条重投消息），模型
+        手里只有「上一条 turn + 这一条」，中间群里说了什么完全断了，于是答非所问。
+        宿主不知道我们吞过什么，所以只能由路由自己把缺口补进这一次请求：只补她上一次
+        请求之后、别人说的那几句，标成背景、不要求她单独回应（**不伪造宿主 turn**，
+        不动 ``req.contexts``，免得把群聊废话永久写进她的历史）。
+
+        虚拟世界正在照看这个会话时不补：它那份旁观记录本来就会进她的提示词，再折一遍
+        同一句话会出现两份（与 :meth:`_burst_lead` 同一条规矩）。
+        """
+
+        umo = str(getattr(event, "unified_msg_origin", "") or "")
+        if not umo or umo not in self._routed_sessions:
+            return ""  # 路由没管过这个会话，就没有「被我们吞掉的消息」
+        if self.settings.context_len <= 0:
+            return ""  # 用户明确关掉了历史现场
+        if self._vm_context_active(umo):
+            return ""
+        rows = self.conversation_context.messages(
+            umo,
+            max_messages=min(int(self.settings.context_len), CONTEXT_BRIDGE_LIMIT),
+            max_chars=CONTEXT_BRIDGE_CHARS,
+        )
+        current = str(event.get_extra("vw_context_event_id") or "")
+        # 这一批自己的消息不算缺口：正文（lead）或系统提示词背景里已经带上了它们，
+        # 再补一遍同一句话就出现两份（重投时整批判定跟着事件走，见 _batch_payload）
+        covered = {current} if current else set()
+        decision = event.get_extra(DECISION_EXTRA)
+        if isinstance(decision, dict):
+            for row in decision.get("batch") or []:
+                if isinstance(row, dict) and row.get("event_id"):
+                    covered.add(str(row["event_id"]))
+        mark = float(self._bridge_mark.get(umo, 0.0))
+        lines: list[str] = []
+        for row in rows:
+            if row.get("is_bot") or str(row.get("event_id") or "") in covered:
+                continue  # 她说的话 / 这一批自己的正文不算缺口
+            try:
+                stamp = float(row.get("occurred_at") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if stamp <= mark:
+                continue  # 上一次请求已经带上过了
+            text = clean_text(str(row.get("text") or ""))
+            if not text:
+                continue
+            lines.append(f"{str(row.get('sender_name') or '有人')}：{clip(text, 80)}")
+        self._bridge_mark[umo] = time.time()
+        if len(self._bridge_mark) > CONTEXT_BRIDGE_TRACKED_SESSIONS:
+            # 只留路由还管着的会话，别让这张表跟着见过的群数一直长
+            self._bridge_mark = {
+                key: value
+                for key, value in self._bridge_mark.items()
+                if key in self._routed_sessions
+            }
+        if not lines:
+            return ""
+        body = "\n".join(f"- {line}" for line in lines)
+        return (
+            "\n\n【你上次开口之后群里说过的话（别人说的，只作背景）】\n"
+            f"{body}\n"
+            "接得上就顺着说，不用逐条回应。"
+        )
 
     @filter.command("router", alias={"意图路由", "ir"})
     async def cmd_router(self, event: AstrMessageEvent):
@@ -396,12 +537,37 @@ class IntentRouterPlugin(Star):
         text = clean_text(event.message_str or "")
         umo = event.unified_msg_origin
 
+        event_id = self._context_event_id(event)
+        now = time.time()
+        if event_id in self._seen_context_events:
+            self._block_event(event)
+            return
+        self._seen_context_events[event_id] = now
+        if len(self._seen_context_events) > 4000:
+            self._seen_context_events = {k: v for k, v in self._seen_context_events.items() if now-v < 1800}
+        self.conversation_context.record(ContextMessage(event_id=event_id, origin_session_id=umo, text=text, message_id=str(getattr(getattr(event, "message_obj", None), "message_id", "") or ""), sender_id=str(event.get_sender_id() or ""), sender_name=self._sender_name(event), occurred_at=now, reply_to={"sender_id": self._reply_target_id(event)}))
+        if umo not in self._host_recovery:
+            self._host_recovery[umo] = await recover_host_history(self.context, self.conversation_context, umo)
+            if len(self._host_recovery) > 200:
+                self._host_recovery.pop(next(iter(self._host_recovery)), None)
+        context_snapshot = await self.context_provider.get(umo, exclude_event_ids=[event_id], max_messages=self.settings.context_len, enabled=self.settings.use_virtual_world_context, timeout=self.settings.context_timeout)
+        event.set_extra("intent_router_context_snapshot", context_snapshot)
+
         # 「收到消息」先落一行：判断是后到的，这一行先保证**每条消息都进日志**。
         # 之后无论走哪条分支，都只用 UPDATE 把这一行补完，不会多出第二条。
         row_id = self._log_incoming(event, umo, text)
 
         if text:
             self._history_append(umo, text)
+
+        # 这个会话归路由管（在生效范围里）：被吞掉的消息只可能发生在这里，
+        # 记一笔给 on_llm_request 的现场补齐用（见 _context_bridge）
+        if self._in_scope(event):
+            self._routed_sessions[umo] = now
+            if len(self._routed_sessions) > CONTEXT_BRIDGE_TRACKED_SESSIONS:
+                self._routed_sessions.pop(
+                    min(self._routed_sessions, key=lambda key: self._routed_sessions[key])
+                )
 
         # 直接指向她 / 命令：规则触发，不过模型
         direct = self._direct_reason(event)
@@ -411,6 +577,29 @@ class IntentRouterPlugin(Star):
         if not self._in_scope(event):
             self._close_row(row_id, umo, text, "out_of_scope", "不在路由生效的群 / 私聊范围里")
             return
+        if not text and self._has_image_component(event):
+            # 图片策略闸门：只管「有图片组件**且**清洗后没有文本」的消息。
+            # 图配文不进来，一个字一个字都照原路走，本闸门对它零影响。
+            action, reason = self._image_decision(event, umo, context_snapshot)
+            if action == "judge":
+                # 交给判断模型：喂一句占位正文，后面整条文本判断链路（安全层、
+                # 噪音、缓存、指纹、概率、熔断）原样复用，只当这条是一句话。
+                text = IMAGE_PLACEHOLDER_TEXT
+            elif action == "pass":
+                if getattr(event, "is_at_or_wake_command", False):
+                    # 私聊 / 真被 @ 或真引用：宿主已经把它送进 LLM 管线了
+                    # （process_stage 只看 is_at_or_wake_command），放行 = 什么都不做。
+                    # 这里**不重投**：重投只会让同一条消息多跑一遍管线。
+                    self._close_row(row_id, umo, text, "image_policy", reason)
+                    # 也不去假造唤醒标记（`event.is_wake = True`）：那会骗过下游，
+                    # 而且它本来也打不开宿主那道门禁（门禁看 is_at_or_wake_command）。
+                    return
+                # 群里非唤醒的裸图：光是 return 谁也送不进 LLM 管线，必须重投。
+                await self._release_image(event, umo, row_id, reason)
+                return
+            else:
+                self._close_row(row_id, umo, text, "no_text", "没有文本内容（纯图片 / 表情等）")
+                return
         if not text:
             self._close_row(row_id, umo, text, "no_text", "没有文本内容（纯图片 / 表情等）")
             return  # 纯图片等没有文本的消息不判断
@@ -440,17 +629,22 @@ class IntentRouterPlugin(Star):
                 clip(text, 40),
             )
         if is_noise(text, min_length=self.settings.min_length, noise_words=self.settings.noise_words):
-            if not alias_hits:
+            if not alias_hits and not context_snapshot.get("coverage", {}).get("continuation_ready", False):
                 self.counters["noise"] += 1
                 self._close_row(row_id, umo, text, "noise", "太短或像语气词，不值得判断")
                 self._block_event(event)
                 return
 
+        judge_provider = await self._resolve_judge_provider(umo)
+        model_fingerprint = self._provider_fingerprint(judge_provider)
         key = cache_key(
             umo,
             text,
             sender=str(event.get_sender_id() or ""),
             reply_to=self._reply_target_id(event),
+            event_id=event_id,
+            context_fingerprint=context_snapshot["snapshot_version"],
+            prompt_version=self.judge_prompt.system() + str(vars(self.settings)) + model_fingerprint,
         )
         now = time.time()
         cached = self.cache.get(key, now)
@@ -470,6 +664,8 @@ class IntentRouterPlugin(Star):
         item = self._make_item(
             event, text, key, judgement_id=row_id, alias_hits=alias_hits
         )
+        item["judge_provider_snapshot"] = judge_provider
+        item["model_fingerprint"] = model_fingerprint
         if self.settings.enable_batch:
             # 她正在群里等群友拿主意时，这几分钟里的消息要尽快交到她手里
             deadline = await self._intervention_deadline(umo)
@@ -565,15 +761,234 @@ class IntentRouterPlugin(Star):
             return False
         return not (gid and gid in self.settings.blacklist)
 
+    # ==================================================================
+    # 图片策略：群里裸发图片（不 @她、不引用她）时接不接话
+    # ==================================================================
+
+    def _image_policy(self) -> str:
+        """当前生效的图片策略。认不出来的值一律当 ``off``（宁可少放行）。
+
+        :class:`Settings` 已经归一化过一次，这里再兜一层：看板 / 手工写入的
+        运行期对象可能绕过 ``__post_init__``。
+        """
+
+        value = str(getattr(self.settings, "image_policy", "") or "").strip().lower()
+        return value if value in IMAGE_POLICIES else "off"
+
+    def _image_decision(
+        self, event: AstrMessageEvent, umo: str, context_snapshot: Any
+    ) -> tuple[str, str]:
+        """一条「有图无字」的消息该去哪儿：``("pass", 原因)`` / ``("judge", "")`` / ``("", "")``。
+
+        ``("", "")`` 表示维持现状（调用方照旧落 ``no_text``）。
+
+        保守口径：快照缺失、降级、字段不全时一律当「她没刚说过话」——
+        ``coverage.continuation_ready`` 只说明"窗口里有她的话"，不代表"刚刚"。
+        """
+
+        policy = self._image_policy()
+        if policy == "off":
+            return "", ""
+        if policy == "reply_or_at":
+            # @她 / AtAll / 引用她的消息在更早的 _direct_reason 里就已经放行了
+            # （宿主的唤醒阶段会把这些情况置成 is_at_or_wake_command）。
+            # 所以这一档在正常平台上既不会看到 @ 也不会看到引用，实际接近退化配置，
+            # 留着只是为了兼容"不设那个标志、也认不出组件指向"的平台。
+            if not (getattr(event, "is_at_or_wake_command", False) or self._points_at_her(event)):
+                return "", ""
+            reason = "图片策略：这条图 @ 了她 / 引用了她"
+        elif policy == "direct":
+            reason = "图片策略：范围内的裸图直接放行"
+        elif policy == "after_her_turn":
+            if not self._recent_bot_turn(context_snapshot, time.time()):
+                return "", ""
+            reason = "图片策略：她刚说过话，这句图接得上"
+        elif policy == "judge":
+            # 由判断模型定夺，不占图片放行额度（放不放是模型的事，
+            # 而且真放行后还有概率 / 熔断 / 冷却那一整套）
+            return "judge", ""
+        else:  # pragma: no cover - _image_policy 已经兜过底
+            return "", ""
+        now = time.time()
+        if not self._image_budget_ok(umo, now):
+            return "", ""
+        self._image_pass_record(umo, now)
+        return "pass", reason
+
+    def _recent_bot_turn(self, context_snapshot: Any, now: float) -> float:
+        """快照里她最近一次「确认过」的发言时间戳；没有 / 不在窗口内返回 0.0。
+
+        只认 ``is_bot`` 为真且确认过的行。快照里的行是 dict（``ContextMessage.public()``
+        的形状），所以读字段一律用 ``.get``，形状不对就当没这条。
+        """
+
+        if not isinstance(context_snapshot, dict):
+            return 0.0
+        rows = context_snapshot.get("messages")
+        if not isinstance(rows, list):
+            return 0.0
+        window = max(
+            0.0, float(getattr(self.settings, "image_after_her_turn_seconds", 0.0) or 0.0)
+        )
+        if window <= 0:
+            return 0.0
+        newest = 0.0
+        for row in rows:
+            if not isinstance(row, dict) or not row.get("is_bot"):
+                continue
+            if not self._snapshot_row_confirmed(row):
+                continue
+            try:
+                stamp = float(row.get("occurred_at") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if stamp != stamp or stamp <= 0 or stamp > now + 60:
+                continue  # NaN / 没有时间 / 未来时间戳：一律不信
+            if now - stamp > window:
+                continue
+            newest = max(newest, stamp)
+        return newest
+
+    @staticmethod
+    def _snapshot_row_confirmed(row: dict[str, Any]) -> bool:
+        """快照里这一行算不算「确实是她说的」。
+
+        快照对 bot 行的要求是 ``delivery`` 为 accepted/delivered **且**
+        ``capture_source == "cooperative_send"``（不合规的整份快照会被判
+        ``unconfirmed_bot`` 丢掉）；本地快照本来就只输出 confirmed 的行，而
+        ``ContextMessage.public()`` 不带 ``confirmed`` 字段。所以这里既认显式的
+        ``confirmed``，也按同一口径自己判一次——两条路都不放过假阳性。
+        """
+
+        if "confirmed" in row:
+            return bool(row.get("confirmed"))
+        return row.get("capture_source") == "cooperative_send" and row.get("delivery") in (
+            "accepted",
+            "delivered",
+        )
+
+    def _image_budget_ok(self, umo: str, now: float) -> bool:
+        """冷却与每小时上限都允许再放行一条吗（顺手清掉过期记录）。"""
+
+        hits = [t for t in self._image_pass_times.get(umo, []) if now - t < IMAGE_PASS_WINDOW]
+        if hits:
+            self._image_pass_times[umo] = hits
+        else:
+            self._image_pass_times.pop(umo, None)
+        cooldown = max(0.0, float(getattr(self.settings, "image_pass_cooldown_seconds", 0.0) or 0.0))
+        if hits and now - max(hits) < cooldown:
+            return False
+        limit = max(0, int(getattr(self.settings, "image_pass_max_per_hour", 0) or 0))
+        return len(hits) < limit
+
+    def _image_pass_record(self, umo: str, now: float) -> None:
+        """记一次「真的放行了」，并做有界裁剪（几百个会话量级，别无限长）。"""
+
+        hits = [t for t in self._image_pass_times.get(umo, []) if now - t < IMAGE_PASS_WINDOW]
+        hits.append(now)
+        self._image_pass_times[umo] = hits
+        while len(self._image_pass_times) > IMAGE_PASS_TRACKED_SESSIONS:
+            oldest = min(
+                self._image_pass_times, key=lambda key: max(self._image_pass_times[key], default=0.0)
+            )
+            self._image_pass_times.pop(oldest, None)
+
+    @staticmethod
+    def _has_image_component(event: AstrMessageEvent) -> bool:
+        """这条消息里有没有图片组件（只认组件类型，绝不读像素 / 内容）。
+
+        宿主与测试桩的组件类不一定是同一个（桩里没有 ``Image``），所以按
+        "类名 + 组件自报的 type"两条路认，都拿不准就当没有（宁可少放行）。
+        """
+
+        message_obj = getattr(event, "message_obj", None)
+        for component in list(getattr(message_obj, "message", []) or []):
+            if type(component).__name__ in ("Image", "ImageComponent"):
+                return True
+            if str(getattr(component, "type", "") or "").strip().lower() in ("image", "picture"):
+                return True
+        return False
+
+    def _points_at_her(self, event: AstrMessageEvent) -> bool:
+        """组件里看得出这条是冲她来的吗（@她 / AtAll / 引用她的消息）。
+
+        认不出来（拿不到自己的 id、组件里没有 At/Reply）一律返回 False：
+        这一档本来就"接近退化配置"，不值得为它做任何猜测。
+        """
+
+        self_id = str(event.get_self_id() or "")
+        if not self_id:
+            return False
+        message_obj = getattr(event, "message_obj", None)
+        for component in list(getattr(message_obj, "message", []) or []):
+            if isinstance(component, At):
+                qq = str(getattr(component, "qq", "") or "")
+                if qq and (qq == self_id or qq.lower() == "all"):
+                    return True
+            elif isinstance(component, Reply):
+                target = str(getattr(component, "sender_id", "") or "")
+                if target and target == self_id:
+                    return True
+        return False
+
+    async def _release_image(
+        self, event: AstrMessageEvent, umo: str, row_id: int, reason: str
+    ) -> None:
+        """把一条「有图无字、但该接」的群消息走现有放行链路送出去。
+
+        为什么**必须重投**（本包最容易被改坏的一处认知）：宿主的门禁
+        （``AstrBot/astrbot/core/pipeline/process_stage/stage.py:55-62``）只认
+        ``event.is_at_or_wake_command``，而这个标志只在唤醒阶段被置位
+        （``AstrBot/astrbot/core/pipeline/waking_check/stage.py:116-160``）。本插件
+        跑在唤醒之后，光 ``return``（既不 stop 也不重投）谁都送不进 LLM 管线——
+        群里非唤醒消息能真走到她面前的唯一机制就是 :meth:`_reinject`
+        （``main.py:1619``）：复制事件 + 补一个假 ``At`` + ``put_nowait``，让新事件
+        重新过一遍完整管线（唤醒阶段看到那个假 At → 进 LLM 管线 → VW 接管回复）。
+        判定链路的放行走的正是 ``_release_batch``（``main.py:1368``）→
+        ``_release_entry``（``main.py:1449``）→ ``_release_now`` /
+        ``_schedule_release`` → ``_reinject``，这里直接复用，不另造一套。
+
+        私聊 / 真被 @ / 真引用（``is_at_or_wake_command`` 为真）不进这里：
+        那些事件本来就到得了她那儿，调用方只补流水就返回。
+        """
+
+        item = self._make_item(event, IMAGE_PLACEHOLDER_TEXT, key="", judgement_id=row_id)
+        item["tunable_snapshot"] = self.tunable
+        # 进批量模式的事件必须先拦下：否则原件还活着、重投又发一份，同一张图两份
+        self._block_event(event)
+        # 合成一条判定：这条图的价值由图片策略给，不由模型给。延迟 / 熔断 /
+        # 安全层 / 意愿仍走 _apply_decision 那一整套（它拦下时自己会补流水）。
+        # 有意**不**写 self.cache：缓存键是按文本算的，两条无文字图片会共用一条键，
+        # 互相串状态。
+        verdict = Verdict(
+            idx=1,
+            directed=True,
+            worth=True,
+            reply_score=0.9,
+            risk=0.0,
+            reason=reason,
+        )
+        item["verdict"] = verdict
+        release = await self._apply_decision(
+            event=event,
+            umo=umo,
+            text=item["text"],
+            verdict=verdict,
+            deferred=True,
+            judgement_id=row_id,
+            tunable_snapshot=self.tunable,
+        )
+        if release is None:
+            # 睡觉 / 安全层 / 意愿 / 密度不通过：_apply_decision 已经拦下并落了流水，
+            # 不要再 _close_row，否则同一行会被写两次。
+            return
+        self._release_batch(
+            [{"item": item, "delay": release[0], "judgement": release[1]}], [item], umo
+        )
+
     def _block_event(self, event: AstrMessageEvent) -> None:
         try:
             event.stop_event()
-        except Exception:
-            pass
-
-    def _mark_wake(self, event: AstrMessageEvent) -> None:
-        try:
-            event.is_wake = True
         except Exception:
             pass
 
@@ -651,6 +1066,8 @@ class IntentRouterPlugin(Star):
             "key": key,
             "judgement_id": int(judgement_id or 0),
             "uuid": uuid.uuid4().hex,
+            "event_id": self._context_event_id(event),
+            "context_snapshot": copy.deepcopy(event.get_extra("intent_router_context_snapshot", {})),
             "ts": time.time(),
             "seq": self._seq,
             "sender": self._sender_name(event),
@@ -681,9 +1098,9 @@ class IntentRouterPlugin(Star):
             grew = self._deadlines.get(
                 umo, buf[0]["ts"] + float(self.settings.interval_min)
             ) + random.uniform(0.0, max(0.0, float(self.settings.interval_step)))
-            self._deadlines[umo] = min(
+            self._deadlines[umo] = max(self._deadlines.get(umo, 0.0), min(
                 grew, buf[0]["ts"] + float(self.settings.batch_interval)
-            )
+            ))
         while len(buf) > 100:
             buf.popleft()
             self.counters["dropped_overflow"] += 1
@@ -783,6 +1200,9 @@ class IntentRouterPlugin(Star):
         ``deferred=False`` 是单条即时判断，消息还活着（放行 = 什么都不做）。
         """
 
+        tunable = self.tunable
+        for item in items:
+            item["tunable_snapshot"] = tunable
         verdicts = await self._judge(items, umo)
         if not verdicts:
             self.counters["judge_failed"] += 1
@@ -836,6 +1256,7 @@ class IntentRouterPlugin(Star):
                 verdict=verdict,
                 deferred=deferred,
                 judgement_id=int(item.get("judgement_id") or 0),
+                tunable_snapshot=tunable,
             )
             if release is not None:
                 ready.append(
@@ -855,6 +1276,7 @@ class IntentRouterPlugin(Star):
         cached: bool = False,
         deferred: bool = True,
         judgement_id: int = 0,
+        tunable_snapshot: Optional[Tunable] = None,
     ) -> Optional[tuple[float, int]]:
         """把一条判断落成"回 / 插一句 / 不回"，并写进流水。
 
@@ -864,8 +1286,12 @@ class IntentRouterPlugin(Star):
         """
 
         now = time.time()
-        snapshot = self.registry.snapshot(umo, now)
-        willing = await self.provider.get(umo)
+        tunable = tunable_snapshot or self.tunable
+        snapshot = Registry(self.storage, tunable).snapshot(umo, now)
+        # 与共享 provider 共用统计，但查询期间参数对象固定，热改不能混搭。
+        provider = WillingnessProvider(mode=self.provider.mode, tunable=tunable, vm_getter=self.provider.vm_getter)
+        provider.stats = self.provider.stats
+        willing = await provider.get(umo)
 
         if willing.sleeping:
             # 她在睡觉：静默，连记录都不用（睡眠门禁在 VM 那边也有，这里再挡一道）
@@ -896,8 +1322,26 @@ class IntentRouterPlugin(Star):
                 verdict,
                 willingness=willing.value,
                 density=snapshot.as_density(),
-                tunable=self.tunable,
+                tunable=tunable,
+                directed=bool(verdict.directed),
             )
+            # 流水里记的是"这一刻算出来的最终等待"：意愿抖动 / 会话冷却 / 上限都合成过。
+            # 真正放行时 _release_entry 会用同一套算法再算一次（冷却那时可能已经走完），
+            # 并把实际值补写回这一行（见 _patch_breakdown）。
+            if deferred:
+                delay, delay_source = self._effective_delay(
+                    outcome.delay,
+                    umo,
+                    tunable,
+                    directed=bool(verdict.directed),
+                    source=outcome.delay_source,
+                    use_cooldown=not self._help_active(umo),
+                )[:2]
+            else:
+                # 即时路径（没开批量）不排队：这条消息自己继续往下走，delay 根本不生效，
+                # 记成"等了多久"会骗人，只留下"叫到她的"这条信息。
+                delay = 0.0
+                delay_source = "directed_bypass" if verdict.directed else "none"
             judgement = self._persist(
                 umo=umo,
                 text=text,
@@ -908,6 +1352,8 @@ class IntentRouterPlugin(Star):
                 willing=willing.value,
                 snapshot=snapshot,
                 judgement_id=judgement_id,
+                delay=delay,
+                delay_source=delay_source,
             )
             if self.debug:
                 logger.info(
@@ -929,7 +1375,7 @@ class IntentRouterPlugin(Star):
             willingness=willing.value,
             density=snapshot.as_density(),
             counts=snapshot.counts,
-            tunable=self.tunable,
+            tunable=tunable,
         )
         judgement = self._persist(
             umo=umo,
@@ -988,8 +1434,29 @@ class IntentRouterPlugin(Star):
         willing: float,
         snapshot: Any,
         judgement_id: int = 0,
+        delay: float = 0.0,
+        delay_source: str = "none",
     ) -> int:
         """写一条判定流水，返回它的 id（看板上就是那一行的编号）。"""
+
+        # 密度系数要一起存下来：看板的「密度惩罚分布」画的就是它。
+        # 以前只存了 weighted_recent / normalized_load 这两个**原料**，看板却去读
+        # breakdown["penalty"]，于是每一行都读成 0，五个桶里永远只有第一个有数——
+        # 图在那儿摆着，但什么都没说。这里按当时的原料把系数算出来存好。
+        try:
+            penalty = round(
+                density_penalty(
+                    Density(
+                        weighted_recent=float(snapshot.weighted_recent or 0.0),
+                        normalized_load=float(snapshot.normalized_load or 0.0),
+                        silence_seconds=float(snapshot.silence_seconds or 0.0),
+                    ),
+                    self.tunable,
+                ),
+                4,
+            )
+        except Exception:
+            penalty = 0.0
 
         breakdown = {
             "willingness": round(float(willing), 4),
@@ -997,9 +1464,13 @@ class IntentRouterPlugin(Star):
             "normalized_load": snapshot.normalized_load,
             "silence_seconds": snapshot.silence_seconds,
             "counts": snapshot.counts,
+            "penalty": penalty,
             "to": verdict.to,
             "directed": verdict.directed,
             "suggested_action": verdict.suggested_action,
+            # 等了多久、为什么等：以前流水里只有"意愿低"，看不出到底压了几秒、是谁压的。
+            "delay": round(max(0.0, float(delay or 0.0)), 2),
+            "delay_source": str(delay_source or "none"),
         }
         try:
             if judgement_id:
@@ -1079,6 +1550,7 @@ class IntentRouterPlugin(Star):
         payload = self._batch_payload(items, chosen, umo)
         for entry in picked:
             entry["decision"] = payload
+            entry["tunable_snapshot"] = entry["item"].get("tunable_snapshot", self.tunable)
             self._release_entry(entry, umo)
 
     def _batch_payload(
@@ -1095,6 +1567,7 @@ class IntentRouterPlugin(Star):
             verdict = item.get("verdict")
             batch.append(
                 {
+                    "event_id": str(item.get("event_id") or ""),
                     "sender": str(item.get("sender") or ""),
                     "sender_id": str(item.get("sender_id") or ""),
                     "message_id": str(item.get("message_id") or ""),
@@ -1115,22 +1588,49 @@ class IntentRouterPlugin(Star):
         }
 
     def _release_entry(self, entry: dict[str, Any], umo: str) -> None:
-        """把一条放回管道：该等就等（意愿排队 + 会话最小间隔），到点再重注入。"""
+        """把一条放回管道：该等就等（意愿抖动 + 会话最小间隔），到点再重注入。"""
 
-        delay = max(0.0, float(entry.get("delay") or 0.0))
-        if not entry.get("help"):
-            # 等她拿到回应这一档不受「两次开口的最小间隔」限制
-            cooldown = self._cooldown_wait(umo)
-            if cooldown > delay:
-                delay = cooldown
+        tunable = entry.get("tunable_snapshot", self.tunable)
+        item = entry.get("item") or {}
+        verdict = item.get("verdict")
+        # 「等她拿到回应」这一档不受两次开口的最小间隔限制（见 _release_batch）
+        help_entry = bool(entry.get("help"))
+        delay, delay_source, clamped = self._effective_delay(
+            entry.get("delay"),
+            umo,
+            tunable,
+            directed=bool(getattr(verdict, "directed", False)),
+            source="willingness",
+            use_cooldown=not help_entry,
+        )
+        # 上限兜底：排队延迟与最小间隔是取较大值，而放行时刻又被记成「下次能开口的
+        # 时间」再叠一次冷却——一条条顶下来，一句回复能被推到几分钟之后。夹住它，
+        # 最坏也只是这么久（0 = 不限）。
+        if clamped:
+            self.counters["delay_clamped"] += 1
+            if self.debug:
+                logger.info(
+                    "intent_router: 延迟超过上限 %.0fs，按上限放行 umo=%s",
+                    float(tunable.reply_delay_max_seconds),
+                    umo,
+                )
+        judgement_id = int(entry.get("judgement") or 0)
         if delay > 0:
             self.counters["delayed"] += 1
+            # 真正生效的等待写回这一行：看板上那一格是"最终值"，不是估算
+            self._patch_breakdown(
+                judgement_id, {"delay": round(delay, 2), "delay_source": delay_source}
+            )
             self._schedule_release(
                 entry["item"]["event"],
                 delay,
                 lead=str(entry.get("lead") or ""),
                 background=str(entry.get("background") or ""),
                 decision=entry.get("decision"),
+                umo=umo,
+                queued_ts=float(item.get("ts") or 0.0),
+                judgement_id=judgement_id,
+                tunable=tunable,
             )
         else:
             self._release_now(
@@ -1139,16 +1639,107 @@ class IntentRouterPlugin(Star):
                 background=str(entry.get("background") or ""),
                 decision=entry.get("decision"),
             )
-        # 记的是"真的发出去"的时刻，后面几条都按它算间隔
+        # 记录预计重投时刻；不是平台实际发送时刻，后续放行按此预订计算间隔
         self._last_release[umo] = time.time() + delay
 
-    def _cooldown_wait(self, umo: str) -> float:
+    def _effective_delay(
+        self,
+        raw_delay: float,
+        umo: str,
+        tunable: Any,
+        *,
+        directed: bool = False,
+        source: str = "none",
+        use_cooldown: bool = True,
+    ) -> tuple[float, str, bool]:
+        """把「意愿延迟 / 会话冷却 / 上限」合成最终等多久，并说清是哪来的。
+
+        纯计算：不动计数器、不打日志。写流水和真正放行都调它，两边数字才对得上。
+        返回 ``(秒数, 来源, 是否被上限夹过)``。
+        """
+
+        if directed:
+            # 叫到她的：不排队，也不受「两次开口最小间隔」限制，立刻回
+            return 0.0, "directed_bypass", False
+        delay = max(0.0, float(raw_delay or 0.0))
+        label = source if delay > 0.0 else "none"
+        if use_cooldown:
+            cooldown = self._cooldown_wait(umo, tunable)
+            if cooldown > delay:
+                delay, label = cooldown, "cooldown"
+        cap = float(tunable.reply_delay_max_seconds)
+        clamped = bool(cap > 0.0 and delay > cap)
+        if clamped:
+            delay = cap
+        return delay, label, clamped
+
+    def _patch_breakdown(self, judgement_id: int, patch: dict[str, Any]) -> None:
+        """事后才知道的结论（实际等待、过期丢弃）补写进那一行流水。"""
+
+        if not judgement_id:
+            return
+        try:
+            self.storage.patch_breakdown(int(judgement_id), patch)
+        except Exception as exc:
+            logger.debug(f"intent_router: 补写流水失败：{exc}")
+
+    def _stale_drop(
+        self,
+        umo: str,
+        queued_ts: float,
+        tunable: Any,
+        judgement_id: int = 0,
+    ) -> bool:
+        """等完之后再看一眼：这条是不是已经过期了。True = 丢掉，不注入。
+
+        过期本身不是丢弃的理由——没人接着说话的时候，晚到的回复还是比没有强。
+        但会话里已经冒出新消息时，把旧的那句再塞回去只会答非所问：宁可少回一句。
+        """
+
+        limit = float(getattr(tunable, "stale_message_seconds", 15.0))
+        if limit <= 0.0 or queued_ts <= 0.0:
+            return False
+        age = time.time() - float(queued_ts)
+        if age <= limit:
+            return False
+        newer: list[dict[str, Any]] = []
+        if umo:
+            try:
+                # 这条消息自己那一行的 ts 在入队之前，不会被算进来
+                newer = self.storage.user_msg_since(umo, float(queued_ts) + 1e-6, limit=1)
+            except Exception as exc:
+                logger.debug(f"intent_router: 查过期消息失败：{exc}")
+        if newer:
+            self.counters["stale_dropped"] += 1
+            self._patch_breakdown(
+                judgement_id, {"delay_source": "stale", "stale": "dropped"}
+            )
+            logger.info(
+                "intent_router: 过期丢弃 umo=%s 已等 %.0fs（上限 %.0fs）且会话已有新消息 #%s",
+                umo,
+                age,
+                limit,
+                judgement_id,
+            )
+            return True
+        self.counters["stale_injected"] += 1
+        self._patch_breakdown(judgement_id, {"stale": "injected"})
+        logger.info(
+            "intent_router: 过期仍注入 umo=%s 已等 %.0fs（上限 %.0fs）但会话没有新消息 #%s",
+            umo,
+            age,
+            limit,
+            judgement_id,
+        )
+        return False
+
+    def _cooldown_wait(self, umo: str, tunable: Optional[Tunable] = None) -> float:
         """离上次开口还差多久：同一条会话里两次放行至少隔这么久。"""
 
         last = float(self._last_release.get(umo, 0.0))
         if not last:
             return 0.0
-        return max(0.0, last + float(self.tunable.reply_cooldown_seconds) - time.time())
+        return max(0.0, last + float((tunable or self.tunable).reply_cooldown_seconds) - time.time())
 
     def _burst_lead(
         self, items: list[dict[str, Any]], chosen: dict[str, Any], umo: str = ""
@@ -1242,12 +1833,21 @@ class IntentRouterPlugin(Star):
         lead: str = "",
         background: str = "",
         decision: Optional[dict[str, Any]] = None,
+        umo: str = "",
+        queued_ts: float = 0.0,
+        judgement_id: int = 0,
+        tunable: Optional[Tunable] = None,
     ) -> None:
-        """排队延迟一会儿再放行（而不是直接拒绝）。"""
+        """排队延迟一会儿再放行（而不是直接拒绝）；醒来先过一次时效检查。"""
 
         async def later() -> None:
             try:
                 await asyncio.sleep(max(0.0, delay))
+                # 等这么久之后，这句话可能已经不该再说了（见 _stale_drop）
+                if self._stale_drop(
+                    umo, queued_ts, tunable or self.tunable, judgement_id
+                ):
+                    return
                 self._release_now(event, lead, background=background, decision=decision)
             except asyncio.CancelledError:
                 raise
@@ -1339,7 +1939,13 @@ class IntentRouterPlugin(Star):
 
         if not items:
             return {}
-        history = self._history_lines(umo)
+        snapshot = await self.context_provider.get(umo, exclude_event_ids=[item.get("event_id", "") for item in items], max_messages=self.settings.context_len, enabled=self.settings.use_virtual_world_context, timeout=self.settings.context_timeout)
+        provider = await self._resolve_judge_provider(umo)
+        model_fingerprint = self._provider_fingerprint(provider)
+        for item in items:
+            item["key"] = cache_key(umo, item["text"], sender=str(item.get("sender_id", "")), reply_to=str(item.get("reply_to", "")), event_id=str(item.get("event_id", "")), context_fingerprint=snapshot["snapshot_version"] + json.dumps([{k: x.get(k) for k in ("event_id", "text", "sender_id", "reply_to", "seq")} for x in items], ensure_ascii=False, sort_keys=True), prompt_version=self.judge_prompt.system() + str(vars(self.settings)) + model_fingerprint)
+        history = [json.dumps(row, ensure_ascii=False, sort_keys=True) for row in snapshot["messages"]]
+        history.insert(0, json.dumps({"source": snapshot["source"], "coverage": snapshot["coverage"], "truncated": snapshot["truncated"]}, ensure_ascii=False))
         payload = [
             {
                 "idx": index,
@@ -1352,7 +1958,7 @@ class IntentRouterPlugin(Star):
         ]
         system_prompt = self.judge_prompt.system()
         user_prompt = self.judge_prompt.user(payload, history)
-        raw, error = await self._call_judge(system_prompt, user_prompt, umo)
+        raw, error = await self._call_judge(system_prompt, user_prompt, umo, provider_snapshot=provider)
         self.counters["judge_calls"] += 1
         self.counters["judged"] += len(items)
         if error or not raw:
@@ -1364,27 +1970,34 @@ class IntentRouterPlugin(Star):
             return {}
         return verdicts
 
+    async def _resolve_judge_provider(self, umo: str) -> Any:
+        provider = None
+        if self.settings.judge_provider_id:
+            try: provider = self.context.get_provider_by_id(self.settings.judge_provider_id)
+            except Exception: pass
+        if provider is None:
+            try: provider = await asyncio.wait_for(self.context.get_using_provider_async(umo), timeout=max(1.0, float(self.settings.judge_timeout)))
+            except asyncio.CancelledError: raise
+            except Exception: return None
+        return provider
+
+    @staticmethod
+    def _provider_fingerprint(provider: Any) -> str:
+        config = getattr(provider, "provider_config", {})
+        if not isinstance(config, dict): config = {}
+        # Whitelist public identity and model options; never copy credentials/URL.
+        values = {k: config.get(k) for k in ("id", "type", "model", "model_name", "temperature", "max_tokens", "top_p") if isinstance(config.get(k), (str, int, float, bool, type(None)))}
+        values["instance"] = id(provider)
+        model = getattr(provider, "model_name", None)
+        if isinstance(model, str): values["model_name"] = model
+        return hashlib.sha256(json.dumps(values, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
     async def _call_judge(
-        self, system_prompt: str, user_prompt: str, umo: str
+        self, system_prompt: str, user_prompt: str, umo: str, *, provider_snapshot: Any = None
     ) -> tuple[str, str]:
         """调用判断模型，返回 ``(原始文本, 错误说明)``。"""
 
-        provider = None
-        if self.settings.judge_provider_id:
-            try:
-                provider = self.context.get_provider_by_id(self.settings.judge_provider_id)
-            except Exception:
-                provider = None
-            if provider is None:
-                logger.warning(
-                    "intent_router: 找不到判断用的 Provider「%s」，改用会话默认",
-                    self.settings.judge_provider_id,
-                )
-        if provider is None:
-            try:
-                provider = await self.context.get_using_provider_async(umo)
-            except Exception as exc:
-                return "", f"没有可用的判断模型：{exc}"
+        provider = provider_snapshot
         if provider is None:
             return "", "没有可用的判断模型"
 
@@ -1396,14 +2009,25 @@ class IntentRouterPlugin(Star):
             kwargs["response_format"] = {"type": "json_object"}
         # 超时兜底：判断模型不回话时不能一直挂着——挂了就按 fail_mode 处理，
         # 而不是把这个会话（乃至别的会话）的缓冲一起卡死。
+        # 排队等判断资格**也算在这段超时里**：以前信号量取在 wait_for 之外，等多久
+        # 都不计入，判断模型一挤，这个会话的等待就没有上界了。
         timeout = max(1.0, float(self.settings.judge_timeout))
-        async with self._judge_semaphore:
+        started = time.monotonic()
+        try:
+            await asyncio.wait_for(self._judge_semaphore.acquire(), timeout=timeout)
+        except asyncio.TimeoutError:
+            self.counters["judge_queue_timeout"] += 1
+            logger.warning(
+                f"intent_router: 排队等判断超过 {timeout:.0f}s，按判断失败处理"
+            )
+            return "", f"排队超时（>{timeout:.0f}s）"
+        try:
             try:
                 response = await asyncio.wait_for(
                     provider.text_chat(
                         prompt=user_prompt, system_prompt=system_prompt, **kwargs
                     ),
-                    timeout=timeout,
+                    timeout=self._judge_left(started, timeout),
                 )
             except asyncio.TimeoutError:
                 self.counters["judge_timeout"] += 1
@@ -1416,7 +2040,7 @@ class IntentRouterPlugin(Star):
                         provider.text_chat(
                             prompt=user_prompt, system_prompt=system_prompt
                         ),
-                        timeout=timeout,
+                        timeout=self._judge_left(started, timeout),
                     )
                 except asyncio.TimeoutError:
                     self.counters["judge_timeout"] += 1
@@ -1426,6 +2050,9 @@ class IntentRouterPlugin(Star):
                     return "", f"判断超时（>{timeout:.0f}s）"
                 except Exception as retry_exc:
                     return "", str(retry_exc)
+        finally:
+            # 取消（管道被拆、插件卸载）也必须还回去：否则这个槽位就永久少一个
+            self._judge_semaphore.release()
         if response is None:
             return "", "判断模型没有返回内容"
         self._record_usage(response)
@@ -1433,6 +2060,15 @@ class IntentRouterPlugin(Star):
         if self.debug:
             logger.info("intent_router 判断输出：\n%s", raw)
         return raw, ""
+
+    @staticmethod
+    def _judge_left(started: float, timeout: float) -> float:
+        """这次调用还能用多久：排队花掉的时间也算在超时里。
+
+        留 0.5 秒下限：排队刚好卡在边界上时，别让后面那次调用一进去就超时。
+        """
+
+        return max(0.5, timeout - (time.monotonic() - started))
 
     def _record_usage(self, response: Any) -> None:
         usage = getattr(response, "usage", None)
@@ -1491,7 +2127,9 @@ class IntentRouterPlugin(Star):
     def _history_lines(self, umo: str) -> list[str]:
         """最近群聊（给判断模型当局部上下文），按时间正序。"""
 
-        history = list(self._history.get(umo, []))[-max(0, self.settings.context_len) :]
+        if self.settings.context_len <= 0:
+            return []
+        history = list(self._history.get(umo, []))[-self.settings.context_len :]
         return [f"{time.strftime('%H:%M', time.localtime(ts))} {text}" for ts, text in history]
     def _virtual_world_plugin(self) -> Any:
         """在同一个 AstrBot 进程里找「虚拟世界」插件实例（没装返回 None）。"""
@@ -1546,7 +2184,7 @@ class IntentRouterPlugin(Star):
         if target in watched:
             return True
         # 容错：配置里写的是短名（比如 vwgroup）时也算它在照看
-        return any(target.endswith(item) or item.endswith(target) for item in watched)
+        return False
 
     # ==================================================================
     # 看板用的 Web API
@@ -1594,6 +2232,9 @@ class IntentRouterPlugin(Star):
             "breaker_long_window": self.tunable.breaker_long_window,
             "reply_cooldown_seconds": self.tunable.reply_cooldown_seconds,
             "reply_queue_delay": self.tunable.reply_queue_delay,
+            "reply_min_gap_jitter_seconds": self.tunable.reply_min_gap_jitter_seconds,
+            "stale_message_seconds": self.tunable.stale_message_seconds,
+            "reply_delay_max_seconds": self.tunable.reply_delay_max_seconds,
             "proactive_enabled": self.tunable.proactive_enabled,
             "willingness_default": self.tunable.willingness_default,
             "vm_timeout": self.tunable.vm_timeout,
@@ -1622,6 +2263,9 @@ class IntentRouterPlugin(Star):
                 "release_policy": self.settings.release_policy,
             },
             "context_len": self.settings.context_len,
+            "chat_context": {**self.context_provider.last_status, "host_recovery": {key: dict(value) for key, value in self._host_recovery.items()}}, 
+            "use_virtual_world_context": self.settings.use_virtual_world_context,
+            "context_timeout": self.settings.context_timeout,
             "groups": {
                 "whitelist": list(self.settings.whitelist),
                 "blacklist": list(self.settings.blacklist),
@@ -1683,22 +2327,40 @@ class IntentRouterPlugin(Star):
         ok = self.storage.set_feedback(judgement_id, value)
         return json_response({"ok": bool(ok)})
 
+    def _params_response(self):
+        return {"params": self._param_dict(), "settings": {k: getattr(self.settings, k) for k in WAIT_FIELDS},
+                "presets": describe(self.settings, self.tunable),
+                "message": "已生效；已排队任务按原时刻完成"}
+
+    def _update_params(self, incoming):
+        settings, tunable = validate(self.settings, self.tunable, incoming)
+        self.effective_store.save(settings, tunable, incoming)
+        self.settings, self.tunable = settings, tunable
+        self.registry.set_tunable(tunable)
+        self.provider.set_tunable(tunable)
+        self.judge_prompt = JudgePrompt(settings)
+        self.cache.clear()
+
     async def api_params(self):
         if request.method == "POST" or str(request.query.get("_method", "")).upper() == "POST":
             payload = await request.json(default={}) or {}
-            if payload.get("reset"):
-                self.tunable = self.overrides.reset()
-            else:
-                incoming = payload.get("params")
-                if not isinstance(incoming, dict):
-                    return error_response("params 必须是对象")
-                merged = {**self._param_dict(), **incoming}
-                self.tunable = self.overrides.save(Tunable(**merged))
-            self.registry.set_tunable(self.tunable)
-            self.provider.set_tunable(self.tunable)
+            try:
+                if payload.get("reset"):
+                    from dataclasses import asdict
+                    incoming = asdict(Tunable())
+                elif "preset" in payload:
+                    preset = payload["preset"]
+                    incoming = expand(preset.get("group"), preset.get("level"))
+                else:
+                    incoming = payload.get("params")
+                    if not isinstance(incoming, dict):
+                        return error_response("params 必须是对象")
+                self._update_params(incoming)
+            except (ValueError, TypeError, AttributeError, OverflowError, OSError) as exc:
+                return error_response(str(exc))
             logger.info("intent_router: 看板更新了核心参数")
-            return json_response({"ok": True, "params": self._param_dict()})
-        return json_response({"params": self._param_dict()})
+            return json_response({"ok": True, **self._params_response()})
+        return json_response(self._params_response())
 
     async def api_control(self):
         payload = await request.json(default={}) or {}
@@ -1708,11 +2370,10 @@ class IntentRouterPlugin(Star):
             self.runtime.save({"enable": self.enable})
             changed.append(f"插件已{'开启' if self.enable else '关闭'}")
         if "proactive_enabled" in payload:
-            self.tunable = self.overrides.save(
-                Tunable(**{**self._param_dict(), "proactive_enabled": bool(payload.get("proactive_enabled"))})
-            )
-            self.registry.set_tunable(self.tunable)
-            self.provider.set_tunable(self.tunable)
+            try:
+                self._update_params({"proactive_enabled": bool(payload.get("proactive_enabled"))})
+            except (ValueError, OSError) as exc:
+                return error_response(str(exc))
             changed.append(
                 f"主动插嘴已{'开启' if self.tunable.proactive_enabled else '关闭'}"
             )

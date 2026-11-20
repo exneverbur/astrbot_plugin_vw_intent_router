@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="dark">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -7,16 +7,19 @@
     <link rel="stylesheet" href="style.css" />
   </head>
   <body>
-    <div id="app">
-      <header class="topbar">
-        <h1>意图路由看板</h1>
-        <div class="topbar-right">
-          <label class="field inline">
+    <div class="shell">
+      <header class="bar">
+        <div class="brand">
+          <h1>意图路由看板</h1>
+          <span id="health-pill" class="pill">读取中…</span>
+        </div>
+        <div class="bar-tools">
+          <label class="ctl">
             <span>会话</span>
             <select id="session"></select>
           </label>
-          <label class="field inline">
-            <span>统计窗口</span>
+          <label class="ctl">
+            <span>窗口</span>
             <select id="window">
               <option value="86400">近 24 小时</option>
               <option value="259200">近 3 天</option>
@@ -24,6 +27,25 @@
               <option value="2592000">近 30 天</option>
             </select>
           </label>
+          <button id="theme-toggle" class="icon-btn" type="button" title="切换深浅色" aria-label="切换深浅色">
+            ◐
+          </button>
+          <button id="refresh" class="primary" type="button">刷新</button>
+        </div>
+      </header>
+
+      <nav class="tabs" role="tablist" aria-label="看板分区">
+        <button class="tab is-active" role="tab" type="button" data-tab="board" aria-selected="true">
+          看板
+        </button>
+        <button class="tab" role="tab" type="button" data-tab="params" aria-selected="false">
+          参数<span id="tab-dirty" class="dot hidden" title="有未保存的修改"></span>
+        </button>
+        <button class="tab" role="tab" type="button" data-tab="data" aria-selected="false">数据</button>
+      </nav>
+
+      <section id="pane-board" class="pane" role="tabpanel" aria-label="看板">
+        <div class="row wrap switches">
           <label class="switch">
             <input type="checkbox" id="enable-toggle" />
             <span>插件启用</span>
@@ -32,77 +54,120 @@
             <input type="checkbox" id="proactive-toggle" />
             <span>主动插嘴</span>
           </label>
-          <button id="refresh" class="primary">刷新</button>
+          <span class="spacer"></span>
+          <span id="updated-at" class="faint"></span>
         </div>
-      </header>
+        <p class="banner hidden" id="paused-banner">
+          插件现在是停用状态：下面都是历史记录，不会再有新的判定。
+          <button id="paused-enable" class="primary" type="button">现在启用</button>
+        </p>
 
-      <p class="muted" id="status-line">加载中…</p>
+        <!-- 一行一条事实，异常才上色；同一句话也给读屏和脚本留一份纯文本 -->
+        <div id="facts" class="facts"></div>
+        <p id="status-line" class="sr-only" aria-live="polite"></p>
 
-      <section class="cards" id="cards"></section>
+        <div id="cards" class="kpis"></div>
 
-      <section class="grid two">
+        <div class="split">
+          <div class="card now-card">
+            <div class="card-head">
+              <h2>此刻</h2>
+              <span class="faint">最近一条判定时的状态</span>
+            </div>
+            <div id="now-body" class="now-body"></div>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <h2>她的回复意愿分布</h2>
+              <span class="faint" id="willingness-note"></span>
+            </div>
+            <p class="hint">
+              意愿来自「虚拟世界」时就是她当时的综合回复意愿，没装则是固定值。低于<b>回复线</b>只排队晚点回，
+              低于<b>插话线</b>就不许主动插嘴。
+            </p>
+            <div id="willingness-chart" class="chart"></div>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <h2>密度惩罚分布</h2>
+              <span class="faint" id="penalty-note"></span>
+            </div>
+            <p class="hint">
+              乘在概率上的系数：越接近 1 表示「她最近说得不多，可以放心开口」，被压到很低说明话太密了。
+            </p>
+            <div id="penalty-chart" class="chart"></div>
+          </div>
+        </div>
+
         <div class="card">
-          <h2>她此刻的意愿分布</h2>
-          <p class="muted">意愿来自「虚拟世界」时，就是她当时的综合回复意愿；没装则是固定值。</p>
-          <div id="willingness-chart" class="chart"></div>
+          <div class="card-head">
+            <h2>判定流水</h2>
+            <span class="faint" id="judgement-note"></span>
+          </div>
+          <p class="hint">
+            每条进入路由的消息都会留一行：分数、概率分解、最终决策。觉得判错就点该行的 👍 / 👎，
+            统计里的「误触发」就是这么攒出来的；点行本身可以展开理由和全部分数。
+          </p>
+          <div id="filters" class="filters" role="group" aria-label="筛选判定流水"></div>
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr>
+                  <th class="col-time">时间</th>
+                  <th class="col-session">会话</th>
+                  <th class="col-text">内容</th>
+                  <th class="col-decision">决策</th>
+                  <th class="col-score">分数</th>
+                  <th class="col-mark">标记</th>
+                </tr>
+              </thead>
+              <tbody id="judgement-body"></tbody>
+            </table>
+          </div>
+          <p class="hint" id="table-note"></p>
+        </div>
+      </section>
+
+      <section id="pane-params" class="pane hidden" role="tabpanel" aria-label="参数">
+        <div class="savebar" id="savebar">
+          <span id="dirty-line" class="dirty-line">没有未保存的修改</span>
+          <div class="row">
+            <button id="params-cancel" class="ghost" type="button">取消修改</button>
+            <button id="params-reset" class="ghost" type="button">五滑块恢复默认</button>
+            <button id="params-save" class="primary" type="button">保存参数</button>
+          </div>
+        </div>
+        <p class="hint">
+          改完点保存立刻生效，不用回 AstrBot 面板重载插件；改动存进 <code>overrides.json</code>，
+          实际生效值另存一份 <code>handfeel-v1.json</code>（首次保存时备份旧配置）。每个参数后面的 <b>?</b> 上停一下（或按 Tab 聚焦）就有说明：它管什么、调大调小会怎样。
+          五档模板第 3 档为当前默认；模板只改本组字段，不改独立开关，已排队任务按原时刻完成。
+        </p>
+        <div id="knobs-form" class="knobs"></div>
+        <details class="card advanced">
+          <summary>
+            <span>参数明细 / 高级设置</span>
+            <span class="faint">批次等待、上下文、模型门限、时间衰减、熔断、保留天数…</span>
+          </summary>
+          <div id="params-form"></div>
+        </details>
+      </section>
+
+      <section id="pane-data" class="pane hidden" role="tabpanel" aria-label="数据">
+        <div class="card">
+          <h2>库里的记录</h2>
+          <p class="hint" id="data-line"></p>
+          <div class="row">
+            <button id="data-export" class="ghost" type="button">导出 JSON</button>
+            <button id="data-prune" class="ghost" type="button">按保留天数清理</button>
+            <button id="data-clear" class="danger" type="button">清空全部记录</button>
+          </div>
         </div>
         <div class="card">
-          <h2>密度惩罚分布</h2>
-          <p class="muted">越接近 1 表示"她最近说得不多，可以放心开口"；被压到很低说明话太密了。</p>
-          <div id="penalty-chart" class="chart"></div>
-        </div>
-      </section>
-
-      <section class="card">
-        <h2>判定流水</h2>
-        <p class="muted">
-          每条进入路由的消息都会留一行：分数、概率分解、最终决策。觉得判错就点该行的 👍 / 👎，
-          统计里的"误触发"就是这么攒出来的。
-        </p>
-        <div class="table-wrap">
-          <table class="table">
-            <thead>
-              <tr>
-                <th>id</th>
-                <th>时间</th>
-                <th>会话</th>
-                <th>内容</th>
-                <th>分数</th>
-                <th>决策</th>
-                <th>p</th>
-                <th>理由</th>
-                <th>标记</th>
-              </tr>
-            </thead>
-            <tbody id="judgement-body"></tbody>
-          </table>
-        </div>
-      </section>
-
-      <section class="card">
-        <h2>核心参数</h2>
-        <p class="muted">
-          每个参数后面的 <b>?</b> 上停一下（或按 Tab 聚焦）就有说明：它管什么、调大调小会怎样。
-          改完点保存立刻生效，不用回 AstrBot 面板重载插件；参数存成
-          <code>overrides.json</code>，想回到默认点「恢复默认」。
-        </p>
-        <p class="muted">
-          攒批的「几条 / 最长等多少秒 / 自适应」在 AstrBot 的插件配置里改（当前值见页面顶部那行状态）。
-        </p>
-        <div id="params-form"></div>
-        <div class="row">
-          <button id="params-save" class="primary">保存参数</button>
-          <button id="params-reset" class="ghost">恢复默认</button>
-        </div>
-      </section>
-
-      <section class="card">
-        <h2>数据</h2>
-        <p class="muted" id="data-line"></p>
-        <div class="row">
-          <button id="data-export" class="ghost">导出 JSON</button>
-          <button id="data-prune" class="ghost">按保留天数清理</button>
-          <button id="data-clear" class="danger">清空全部记录</button>
+          <h2>记录保留多久</h2>
+          <p class="hint">
+            她在群里说过的话和判定流水都存在 <code>router.db</code>，插件启动时清掉过期的。
+            想改天数去「参数 → 高级设置 → 记录」；上面的分布图只统计所选窗口内的数据。
+          </p>
         </div>
       </section>
     </div>

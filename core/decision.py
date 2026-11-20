@@ -3,12 +3,14 @@
 这里不碰 IO，全部是纯函数，方便直接把边界情况全测一遍。
 两条路径严格分开：
 
-- **正常回复**：模型说值得回（worth），只做轻冷却 + 轻惩罚，意愿太低就排队延迟；
+- **正常回复**：模型说值得回（worth），只做轻冷却 + 轻惩罚；意愿低不延迟
+  （只影响回不回 / 回多短），叫到她的直接回；
 - **主动插嘴**：完全不相关但确实是个好梗，才有极低概率插一句，且要过硬熔断。
 """
 
 from __future__ import annotations
 
+import random
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -72,6 +74,9 @@ class Outcome:
     base: float = 0.0
     penalty: float = 0.0
     delay: float = 0.0
+    """这一条自己要等多久（秒）；冷却 / 上限由调用方再叠（见 main._effective_delay）。"""
+    delay_source: str = "none"
+    """``none | willingness | cooldown | directed_bypass | stale``，给看板看的来源。"""
     reason: str = ""
 
     def as_dict(self) -> dict[str, Any]:
@@ -81,6 +86,7 @@ class Outcome:
             "base": round(self.base, 4),
             "penalty": round(self.penalty, 4),
             "delay": round(self.delay, 2),
+            "delay_source": self.delay_source,
             "reason": self.reason,
         }
 
@@ -113,9 +119,18 @@ def breakers_hit(
 
 
 def decide_reply(
-    verdict: Verdict, *, willingness: float, density: Density, tunable: Any
+    verdict: Verdict,
+    *,
+    willingness: float,
+    density: Density,
+    tunable: Any,
+    directed: bool = False,
 ) -> Outcome:
-    """正常回复路径：worth=true 时用，只做轻冷却 + 轻惩罚。"""
+    """正常回复路径：worth=true 时用，只做轻冷却 + 轻惩罚。
+
+    ``directed`` 是"这句是冲她说的"：不排队、不冷却，直接回（真正的 @ 走
+    ``main._direct_reason``，根本进不到这里；这里管的是模型判成叫她的那类）。
+    """
 
     penalty = density_penalty(density, tunable)
     priority = verdict.reply_score * (0.8 + 0.2 * penalty)
@@ -126,10 +141,21 @@ def decide_reply(
         probability=min(1.0, max(0.0, priority)),
         reason=verdict.reason,
     )
+    if directed:
+        # 叫到她的：立刻回。延迟不是"手懒"的表示，答得慢只会显得没听见。
+        outcome.delay = 0.0
+        outcome.delay_source = "directed_bypass"
+        outcome.reason = (outcome.reason + "·叫到她的，直接回").strip()
+        return outcome
     if willingness < float(tunable.reply_willingness_line):
-        # 意愿太低：不拒绝，但让她晚一点回，别显得秒答
-        outcome.delay = float(tunable.reply_queue_delay)
-        outcome.reason = (outcome.reason + "；意愿偏低，排队延迟").strip("；")
+        # 意愿低只影响"回不回 / 回多短"，**不制造延迟**：以前这里固定等 30 秒，
+        # 结果是人家早聊到下一件事了，她才把上一句接上。想留一点喘气感，
+        # 用 reply_min_gap_jitter_seconds（默认 0，也就是不延迟）。
+        outcome.reason = (outcome.reason + "；意愿偏低（不延迟）").strip("；")
+        jitter = max(0.0, float(getattr(tunable, "reply_min_gap_jitter_seconds", 0.0)))
+        if jitter > 0.0:
+            outcome.delay = round(random.uniform(0.0, jitter), 2)
+            outcome.delay_source = "willingness" if outcome.delay > 0.0 else "none"
     return outcome
 
 
@@ -149,7 +175,7 @@ def decide_proactive(
         outcome.reason = "主动插嘴已关闭"
         return outcome
     if float(verdict.rare_interject_score) < float(tunable.rare_threshold):
-        outcome.reason = f"稀有度不足（{verdict.rare_interject_score:.2f}）"
+        outcome.reason = f"插话价值不足（{verdict.rare_interject_score:.2f}）"
         return outcome
     if float(verdict.confidence) < float(tunable.confidence_threshold):
         outcome.reason = f"把握不足（{verdict.confidence:.2f}）"

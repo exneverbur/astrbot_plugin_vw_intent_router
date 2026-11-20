@@ -174,6 +174,36 @@ class Storage:
             self._conn.commit()
             return bool(cursor.rowcount)
 
+    def patch_breakdown(self, judgement_id: int, patch: dict[str, Any]) -> bool:
+        """只改 breakdown 里的几个键，别的不动。
+
+        有些结论是**事后**才知道的：真正等了多久（``delay``）、等完是不是
+        已经过期该丢（``delay_source=stale``）。整行重写会把判定那一刻的
+        意愿 / 密度一起冲掉，所以这里只做合并。
+        """
+
+        if not judgement_id or not patch:
+            return False
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT breakdown FROM judgement WHERE id = ?", (int(judgement_id),)
+            ).fetchone()
+            if row is None:
+                return False
+            try:
+                data = json.loads(row["breakdown"] or "{}")
+            except (TypeError, ValueError):
+                data = {}
+            if not isinstance(data, dict):
+                data = {}
+            data.update(patch)
+            cursor = self._conn.execute(
+                "UPDATE judgement SET breakdown = ? WHERE id = ?",
+                (json.dumps(data, ensure_ascii=False), int(judgement_id)),
+            )
+            self._conn.commit()
+            return bool(cursor.rowcount)
+
     # ---------------- 读 ----------------
 
     def speech_since(self, umo: str, since: float, limit: int = 5000) -> list[dict[str, Any]]:

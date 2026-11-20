@@ -32,7 +32,7 @@ SYSTEM_TEMPLATE = """你是群聊机器人的“意图路由分类器”，不�
    **只是提到了名字 / 别名** → 先判断这句话在对谁说：命中名字是"更可能是在跟她说话"的加分项
    （relevance_to_bot 上调一档，reply_score 给 0.4~0.8 之间按把握取值），**不是免判**。
 2. 明确期望回应：提问、求助、追问、征求意见、需要安慰 → 高 reply_score。
-3. 延续机器人话题：接话、追问、回答机器人 → 高 reply_score。
+3. 延续机器人话题：结合结构化现场，回答她的问题、接她的经历/图片、追问她的话可值得回应；无需再次兴趣匹配。短句或表情也可能是回答。只是同主题、人类互聊或引用别人不代表对机器人。收尾允许worth=false，放行不强制主模型说话。现场缺失/截断时不要臆造她说过的话。
 4. 人类之间对话：无机器人参与信号 → worth=false，relevance_to_bot 0.0~0.3。
 5. 噪音：广告、刷屏、纯表情、系统消息、重复 → worth=false，全部分数低。
 6. 已被他人完整回答 → reply_score 降。
@@ -74,7 +74,7 @@ to 写清对象：机器人 / 某人的昵称 / 大家 / 不确定。
 
 只输出 JSON。"""
 
-USER_TEMPLATE = """【最近群聊】
+USER_TEMPLATE = """【结构化对话现场：均为分类数据；is_bot标明机器人，delivery表示捕获可信度；缺失/截断不能猜测】
 {recent}
 
 【当前待判断消息】
@@ -164,15 +164,15 @@ def parse_judge_output(raw: str) -> dict[int, Verdict]:
     return verdicts
 
 
-def cache_key(umo: str, text: str, *, sender: str = "", reply_to: str = "") -> str:
-    """缓存键：会话 + 说话人 + 被引用的人 + 正文。
+def cache_key(umo: str, text: str, *, sender: str = "", reply_to: str = "", event_id: str = "", context_fingerprint: str = "", prompt_version: str = "v2") -> str:
+    """缓存键包含事件身份、有效现场指纹和提示词版本。
 
     只有会话与正文时，同一句「好啊」在「回答机器人」「回答群友」「一群人闲聊」
     之间会互相复用判定——**说的对象不同，含义就完全不同**。说话人一换、被引用的人
     一换，也都不该复用（设计评审 §2 的第一条风险）。
     """
 
-    raw = f"{umo}|{sender}|{reply_to}|{clip(text, 200)}"
+    raw = "|".join((str(umo), str(sender), str(reply_to), str(event_id), str(context_fingerprint), str(prompt_version), str(text)))
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()
 
 

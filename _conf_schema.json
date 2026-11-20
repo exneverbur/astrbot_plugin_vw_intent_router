@@ -6,6 +6,17 @@
     "type": "bool",
     "default": true
   },
+  "use_virtual_world_context": {
+    "description": "优先读取VW聊天上下文",
+    "hint": "默认开启；仅精确当前会话。接口缺失、禁用、超时或覆盖不足时回本地现场。与意愿来源独立。",
+    "type": "bool",
+    "default": true
+  },
+  "context_timeout": {
+    "description": "VW上下文读取总超时（秒）",
+    "type": "float",
+    "default": 0.5
+  },
   "judge_provider": {
     "description": "判断用 LLM（下拉选择）",
     "hint": "只负责给每条消息打分的低成本模型。留空使用会话当前默认 Provider。建议新建一个用便宜模型（如 gpt-4o-mini / deepseek-chat）的 Provider，和主人格分开。",
@@ -31,10 +42,14 @@
     "hint": "交给判断（默认）：命别名只当加分线索，仍然判断这句话在对谁说；直接放行：老行为，命别名就不判断、直接交给她。",
     "type": "string",
     "default": "judge",
-    "options": {
-      "judge": "交给判断（推荐）",
-      "direct": "直接放行（省一次判断）"
-    }
+    "options": [
+      "judge",
+      "direct"
+    ],
+    "labels": [
+      "交给判断（推荐）",
+      "直接放行（省一次判断）"
+    ]
   },
   "persona": {
     "description": "简略人设",
@@ -107,7 +122,14 @@
     "description": "噪音词",
     "hint": "整条消息就是这些词（打卡、签到之类）时直接丢掉，不花钱判断。",
     "type": "list",
-    "default": ["打卡", "签到", "冒泡", "收到", "顶", "+1"]
+    "default": [
+      "打卡",
+      "签到",
+      "冒泡",
+      "收到",
+      "顶",
+      "+1"
+    ]
   },
   "pass_prefix": {
     "description": "直接放行的前缀",
@@ -163,11 +185,44 @@
     "type": "string",
     "default": "block"
   },
-  "passthrough": {
-    "description": "其他插件已回复的不重复回",
-    "hint": "开启后，如果这条消息已经被别的插件发过消息，就跳过它。",
-    "type": "bool",
-    "default": true
+  "image_policy": {
+    "description": "群里裸发图片怎么办",
+    "hint": "只管「只发了图、一个字都没写」的消息（图配文一律走原路）。维持现状：照旧当没文本丢掉，不理；她刚说过话才接（默认）：她 5 分钟内确实在群里发过言，就放这条图过去；只认指向她的：只有 @她 / 引用她才放（宿主通常在她被 @ 时早就放行了，这档基本等于关）；裸图都放：范围内只要有图就放；交给判断：把这条图当一句话交给判断模型打分（会花钱）。填错值按「维持现状」处理。",
+    "obvious_hint": true,
+    "type": "string",
+    "default": "after_her_turn",
+    "options": [
+      "off",
+      "after_her_turn",
+      "reply_or_at",
+      "direct",
+      "judge"
+    ],
+    "labels": [
+      "维持现状（不理）",
+      "她刚说过话才接（默认）",
+      "只认指向她的（@ / 引用）",
+      "范围内裸图都放",
+      "交给判断模型"
+    ]
+  },
+  "image_after_her_turn_seconds": {
+    "description": "「她刚说过话」算多久内（秒）",
+    "hint": "只有上面选了「她刚说过话才接」才有用。她最近一次发言在这个时间窗内，才算接得上话。默认 300（5 分钟）。",
+    "type": "int",
+    "default": 300
+  },
+  "image_pass_cooldown_seconds": {
+    "description": "两次放行最短间隔（秒）",
+    "hint": "同一个群两次放行裸图之间至少隔这么久，免得一群人连发图把她刷出来。默认 300（5 分钟）。填 0 = 不设间隔。",
+    "type": "int",
+    "default": 300
+  },
+  "image_pass_max_per_hour": {
+    "description": "每小时最多放行几次",
+    "hint": "同一个群每小时最多因为裸图放行几次。默认 12。填 0 = 一次都不放。重启后计数清零。",
+    "type": "int",
+    "default": 12
   },
   "cache": {
     "description": "复用判断结果",
@@ -213,7 +268,7 @@
   },
   "judge_timeout": {
     "description": "判断超时（秒）",
-    "hint": "判断模型多少秒不回话就算失败（按「判断失败时怎么办」处理）。默认 30。",
+    "hint": "判断模型多少秒不回话就算失败（按「判断失败时怎么办」处理）。默认 30。并发满了、在排队等判断槽位的时间也算在这里面。",
     "type": "float",
     "default": 30
   },

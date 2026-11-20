@@ -48,11 +48,21 @@ def build_report(
         if key in by_decision:
             by_decision[key] += 1
 
+    # 只有**真判过**的行才有 breakdown.willingness；占位行（等判定 / 噪声 /
+    # 没有文字 / 不在范围）和历史老行没有。把它们算进分布，会让 0~0.2 那个桶
+    # 虚高（读成「她意愿都很低」），所以分布只统计有原料的行。
+    scored = [
+        item
+        for item in rows
+        if isinstance(item.get("breakdown"), dict) and "willingness" in item["breakdown"]
+    ]
     willingness_values = [
-        float((item.get("breakdown") or {}).get("willingness") or 0.0) for item in rows
+        float(item["breakdown"].get("willingness") or 0.0) for item in scored
     ]
     penalty_values = [
-        float((item.get("breakdown") or {}).get("penalty") or 0.0) for item in rows
+        float(item["breakdown"]["penalty"])
+        for item in scored
+        if item["breakdown"].get("penalty") is not None
     ]
     candidates = [item for item in rows if not item.get("worth")]
     proactive_ready = [
@@ -74,6 +84,7 @@ def build_report(
         "storage": storage.stats(),
         "counts": {
             "judged": len(rows),
+            "scored": len(scored),
             "by_decision": by_decision,
             "feedback": {"good": feedback_good, "bad": feedback_bad},
         },
@@ -89,6 +100,11 @@ def build_report(
             "weighted_recent_W": breakdown.get("weighted_recent", 0.0),
             "normalized_load": breakdown.get("normalized_load", 0.0),
             "willingness": breakdown.get("willingness", 0.0),
+            # 看板的「此刻」三个表用它：最近一条判定时她的状态。
+            "penalty": breakdown.get("penalty"),
+            "silence_seconds": breakdown.get("silence_seconds", 0.0),
+            "counts": breakdown.get("counts") or {},
+            "breakdown": breakdown,
         },
         "willingness_provider": provider_status,
         "counters": counters,
