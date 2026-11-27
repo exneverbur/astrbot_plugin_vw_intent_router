@@ -164,10 +164,10 @@ class Settings:
     context_timeout: float = 0.5
     enable_batch: bool = True
     batch_size: int = 5
-    batch_interval: float = 30.0
+    batch_interval: float = 20.0
     adaptive: bool = True
-    interval_min: float = 5.0
-    interval_step: float = 8.0
+    interval_min: float = 3.0
+    interval_step: float = 4.0
     buffer_seconds: float = 120.0
     release_policy: str = "latest"
     failure_policy: str = "block"
@@ -184,7 +184,7 @@ class Settings:
     """同一会话每小时最多放行几次（0 = 一次都不放行）。"""
     json_mode: bool = True
     temperature: float = 0.1
-    max_tokens: int = 120
+    max_tokens: int = 160
     concurrency: int = 4
     judge_timeout: float = 30.0
     debug: bool = False
@@ -216,34 +216,54 @@ class Settings:
         )
 
 
+def _cfg_with_advanced(config: Any, key: str, default: Any) -> Any:
+    """优先读新版 ``advanced.<key>``，缺失或为空时回退顶层旧键，保持向后兼容。"""
+
+    adv = config.get("advanced") if hasattr(config, "get") else None
+    if isinstance(adv, dict) and key in adv:
+        val = adv.get(key)
+        # 列表或字符串在折叠组里留空时，若旧顶层有配置则沿用旧值
+        if isinstance(default, list):
+            if val:
+                return val
+        elif isinstance(default, bool):
+            if val != default or key not in config:
+                return val
+        elif val not in (None, ""):
+            if val != default or key not in config:
+                return val
+    return config.get(key, default)
+
+
 def cfg_bool(config: Any, key: str, default: bool) -> bool:
-    value = config.get(key, default)
+    value = _cfg_with_advanced(config, key, default)
     if isinstance(value, str):
         return value.strip().lower() in ("1", "true", "yes", "on", "开启", "是")
     return bool(value)
 
 
 def cfg_str(config: Any, key: str, default: str) -> str:
-    value = config.get(key, default)
+    value = _cfg_with_advanced(config, key, default)
     return str(value) if value is not None else default
 
 
 def cfg_num(config: Any, key: str, default: float) -> float:
     try:
-        return float(config.get(key, default))
+        return float(_cfg_with_advanced(config, key, default))
     except (TypeError, ValueError):
         return default
 
 
 def cfg_int(config: Any, key: str, default: int) -> int:
     try:
-        return int(float(config.get(key, default)))
+        return int(float(_cfg_with_advanced(config, key, default)))
     except (TypeError, ValueError):
         return default
 
 
 def cfg_list(config: Any, key: str, default: list | None = None) -> list:
-    value = config.get(key, default if default is not None else [])
+    fallback = default if default is not None else []
+    value = _cfg_with_advanced(config, key, fallback)
     if isinstance(value, str):
         return [item.strip() for item in value.replace("，", ",").split(",") if item.strip()]
     return list(value) if isinstance(value, (list, tuple)) else []
@@ -270,10 +290,10 @@ def settings_from_config(config: Any, *, data_dir: str = "") -> Settings:
         context_timeout=max(0.05, cfg_num(config, "context_timeout", 0.5)),
         enable_batch=cfg_bool(config, "enable_batch", True),
         batch_size=max(1, cfg_int(config, "batch_size", 5)),
-        batch_interval=max(1.0, cfg_num(config, "batch_interval", 30)),
+        batch_interval=max(1.0, cfg_num(config, "batch_interval", 20)),
         adaptive=cfg_bool(config, "adaptive", True),
-        interval_min=max(0.0, cfg_num(config, "interval_min", 5)),
-        interval_step=max(0.0, cfg_num(config, "interval_step", 8)),
+        interval_min=max(0.0, cfg_num(config, "interval_min", 3)),
+        interval_step=max(0.0, cfg_num(config, "interval_step", 4)),
         buffer_seconds=max(10.0, cfg_num(config, "buffer_age", 120)),
         release_policy=cfg_str(config, "release", "latest").strip().lower(),
         failure_policy=cfg_str(config, "fail_mode", "block").strip().lower(),
@@ -282,7 +302,7 @@ def settings_from_config(config: Any, *, data_dir: str = "") -> Settings:
         cache_cap=max(10, cfg_int(config, "cache_cap", 2000)),
         json_mode=cfg_bool(config, "json_mode", True),
         temperature=cfg_num(config, "temperature", 0.1),
-        max_tokens=max(16, cfg_int(config, "max_tokens", 120)),
+        max_tokens=max(16, cfg_int(config, "max_tokens", 160)),
         image_policy=cfg_str(config, "image_policy", "after_her_turn").strip().lower() or "off",
         image_after_her_turn_seconds=max(0.0, cfg_num(config, "image_after_her_turn_seconds", 300)),
         image_pass_cooldown_seconds=max(0.0, cfg_num(config, "image_pass_cooldown_seconds", 300)),

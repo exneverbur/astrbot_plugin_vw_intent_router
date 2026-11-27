@@ -148,9 +148,12 @@ def decide_reply(
         outcome.reason = (outcome.reason + "·叫到她的，直接回").strip()
         return outcome
     if willingness < float(tunable.reply_willingness_line):
-        # 意愿低只影响"回不回 / 回多短"，**不制造延迟**：以前这里固定等 30 秒，
-        # 结果是人家早聊到下一件事了，她才把上一句接上。想留一点喘气感，
-        # 用 reply_min_gap_jitter_seconds（默认 0，也就是不延迟）。
+        # 意愿低时：非直接点名且 reply_score 偏弱（0 < score < 0.75）的普通闲话直接收口不回；
+        # 强相关话题（>= 0.75）或未打分的合成判定照常放行（不制造固定延迟）。
+        if 0.0 < float(verdict.reply_score) < 0.75:
+            outcome.decision = IGNORE
+            outcome.reason = (outcome.reason + "；意愿偏低，普通闲话先不接").strip("；")
+            return outcome
         outcome.reason = (outcome.reason + "；意愿偏低（不延迟）").strip("；")
         jitter = max(0.0, float(getattr(tunable, "reply_min_gap_jitter_seconds", 0.0)))
         if jitter > 0.0:

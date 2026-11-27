@@ -6,121 +6,185 @@
     "type": "bool",
     "default": true
   },
-  "use_virtual_world_context": {
-    "description": "优先读取VW聊天上下文",
-    "hint": "默认开启；仅精确当前会话。接口缺失、禁用、超时或覆盖不足时回本地现场。与意愿来源独立。",
-    "type": "bool",
-    "default": true
-  },
-  "context_timeout": {
-    "description": "VW上下文读取总超时（秒）",
-    "type": "float",
-    "default": 0.5
-  },
   "judge_provider": {
-    "description": "判断用 LLM（下拉选择）",
-    "hint": "只负责给每条消息打分的低成本模型。留空使用会话当前默认 Provider。建议新建一个用便宜模型（如 gpt-4o-mini / deepseek-chat）的 Provider，和主人格分开。",
+    "description": "判断用小模型",
+    "hint": "只负责给群消息打分的低成本模型（建议选便宜、快的模型，如 deepseek-chat / qwen-flash / gpt-4o-mini）。留空使用当前会话默认模型。",
     "_special": "select_provider",
     "obvious_hint": true,
     "type": "string",
     "default": ""
   },
   "bot_name": {
-    "description": "机器人名字",
-    "hint": "判断时告诉她「谁在说话」，填她在群里的名字即可。留空用「这个机器人」。",
+    "description": "她的名字",
+    "hint": "她在群里的名字，用于判断别人是不是在叫她。留空用「这个机器人」。",
+    "obvious_hint": true,
     "type": "string",
     "default": ""
   },
   "bot_aliases": {
     "description": "别名 / 昵称",
-    "hint": "群友平时怎么叫她（一条一个）。默认只当判断的线索（命中会提醒模型「更可能是在叫她」）；想要老行为就改下面的「命中别名怎么办」。",
+    "hint": "群友平时怎么叫她（一行一个）。命中名字会作为「更可能是在叫她」的强线索交给判断模型。",
     "type": "list",
     "default": []
   },
-  "alias_policy": {
-    "description": "命中别名怎么办",
-    "hint": "交给判断（默认）：命别名只当加分线索，仍然判断这句话在对谁说；直接放行：老行为，命别名就不判断、直接交给她。",
-    "type": "string",
-    "default": "judge",
-    "options": [
-      "judge",
-      "direct"
-    ],
-    "labels": [
-      "交给判断（推荐）",
-      "直接放行（省一次判断）"
-    ]
-  },
   "persona": {
-    "description": "简略人设",
-    "hint": "一句话说明她是谁、会接什么话题。越简略越省 token，不用写完整人设。",
+    "description": "一句话人设与感兴趣的话题",
+    "hint": "简短说明她是谁、喜欢接什么话题、不理什么话题。越简洁越省 token，不用贴完整人设。",
     "obvious_hint": true,
     "type": "text",
-    "default": "你是群里的傲娇网瘾 AI 少女。群友会叫你「大肥鱼」「蓝色小虎鲸」——有人这样叫你时就是在叫你本人。遇到美食、AI 技术、编程、吐槽、求助这类话题会主动搭话；纯表情复读、普通寒暄不会参与。"
+    "default": "你是群里的傲娇网瘾 AI 少女。遇到美食、AI 技术、编程、吐槽、求助这类话题会主动搭话；纯表情复读、普通寒暄不会参与。"
   },
   "group_rules": {
-    "description": "群规 / 禁忌",
-    "hint": "这个群不能聊什么、不能做什么。写进判断提示词，越具体越有用。留空表示没有特别规定。",
+    "description": "群规 / 不接的话题",
+    "hint": "这个群不能聊什么、绝对不要接什么话（可选，写具体比调参数有用）。分群专属规则可在「意图路由看板 → 参数」里设置。",
     "type": "text",
     "default": ""
   },
+  "whitelist": {
+    "description": "只在这些群生效（白名单）",
+    "hint": "填群号。留空表示所有群都生效。",
+    "type": "list",
+    "default": []
+  },
+  "blacklist": {
+    "description": "在这些群不生效（黑名单）",
+    "hint": "填群号，优先级高于白名单。",
+    "type": "list",
+    "default": []
+  },
+  "image_policy": {
+    "description": "群友单发图片（没配字）怎么办",
+    "hint": "只管「只发了图、一个字都没写」的消息（图配文一律正常判断）。",
+    "obvious_hint": true,
+    "type": "string",
+    "default": "after_her_turn",
+    "options": [
+      "off",
+      "after_her_turn",
+      "direct",
+      "judge"
+    ],
+    "labels": [
+      "不理（维持现状）",
+      "她刚说过话才接（默认）",
+      "范围内裸图都接",
+      "交给判断模型"
+    ]
+  },
+  "advanced": {
+    "description": "进阶过滤与排障（一般不用改）",
+    "hint": "需要屏蔽特定词、设置免判前缀或排障时再展开；日常说话快慢和频次请去插件详情页的「意图路由看板 → 参数」拉滑块。",
+    "type": "object",
+    "items": {
+      "block_words": {
+        "description": "屏蔽词",
+        "hint": "消息包含这些词时直接拦下，不判断也不回复。",
+        "type": "list",
+        "default": []
+      },
+      "pass_prefix": {
+        "description": "直接放行的前缀",
+        "hint": "以这些前缀开头的消息跳过判断直接放行，例如「。」「~」。",
+        "type": "list",
+        "default": []
+      },
+      "fail_mode": {
+        "description": "判断模型异常时怎么办",
+        "hint": "block = 保持安静（默认，推荐）；pass = 直接放行交给主人格。",
+        "type": "string",
+        "default": "block",
+        "options": [
+          "block",
+          "pass"
+        ],
+        "labels": [
+          "保持安静（推荐）",
+          "直接放行"
+        ]
+      },
+      "debug": {
+        "description": "调试日志",
+        "hint": "把判断输入输出写入 AstrBot 日志（含群聊内容，排障完建议关闭）。",
+        "type": "bool",
+        "default": false
+      }
+    }
+  },
+  "use_virtual_world_context": {
+    "description": "优先读取VW聊天上下文",
+    "invisible": true,
+    "type": "bool",
+    "default": true
+  },
+  "context_timeout": {
+    "description": "VW上下文读取总超时（秒）",
+    "invisible": true,
+    "type": "float",
+    "default": 0.5
+  },
+  "alias_policy": {
+    "description": "命中别名怎么办",
+    "invisible": true,
+    "type": "string",
+    "default": "judge"
+  },
   "enable_batch": {
     "description": "批量判断",
-    "hint": "开启后攒几条一次判（省 token、允许上下文推断）；关闭则每条即时判断（更快但更贵）。",
+    "invisible": true,
     "type": "bool",
     "default": true
   },
   "batch_size": {
     "description": "攒够几条就判断",
-    "hint": "缓冲里攒够这么多条就立刻判断，不等剩下的等待时间。默认 5 条。",
+    "invisible": true,
     "type": "int",
     "default": 5
   },
   "batch_interval": {
     "description": "最长等待秒数",
-    "hint": "首条消息进队后最多等这么久就强制判断（硬上限，自适应也不会超过它）。也是无指向消息的最长回复延迟。默认 30。",
+    "invisible": true,
     "type": "int",
-    "default": 30
+    "default": 20
   },
   "adaptive": {
     "description": "自适应等待",
-    "hint": "开着：首批消息随机等 interval_min~2×interval_min 秒，之后每来一条新消息再多等 0~interval_step 秒，最多到 batch_interval。冷群回得快，火热群会等到大家说完再开口。关掉则固定等到 batch_interval。默认开。",
+    "invisible": true,
     "type": "bool",
     "default": true
   },
   "interval_min": {
     "description": "冷群最短等待秒数",
-    "hint": "自适应开启时，只有一两条消息时的大致等待时间（实际取 interval_min~2×interval_min 之间的随机值，不超过 batch_interval）。默认 5。",
+    "invisible": true,
     "type": "int",
-    "default": 5
+    "default": 3
   },
   "interval_step": {
-    "description": "每条新消息再加多少秒",
-    "hint": "自适应开启时，缓冲里每新来一条消息就随机延长 0~interval_step 秒，让火热群多攒几句再判断。填 0 = 新消息不再延长。默认 8。",
+    "description": "停手静默等待秒数",
+    "invisible": true,
     "type": "int",
-    "default": 8
+    "default": 4
   },
   "buffer_age": {
     "description": "过期消息丢弃秒数",
-    "hint": "缓冲里超过这么久还没判的消息直接丢掉，避免回复几十秒前的话题。默认 120。",
+    "invisible": true,
     "type": "int",
     "default": 120
   },
   "context_len": {
     "description": "带几条群聊当上下文",
-    "hint": "判断时附上的最近消息条数（每条会截断）。0 表示不带上下文。默认 10。",
+    "invisible": true,
     "type": "int",
     "default": 10
   },
   "min_length": {
     "description": "少于几个字不判断",
-    "hint": "太短的消息直接当噪音丢掉，默认 2。",
+    "invisible": true,
     "type": "int",
     "default": 2
   },
   "noise_words": {
     "description": "噪音词",
-    "hint": "整条消息就是这些词（打卡、签到之类）时直接丢掉，不花钱判断。",
+    "invisible": true,
     "type": "list",
     "default": [
       "打卡",
@@ -132,155 +196,122 @@
     ]
   },
   "pass_prefix": {
-    "description": "直接放行的前缀",
-    "hint": "以这些前缀开头的消息直接放行（不判断）。例如「。」「~」。",
-    "type": "list",
-    "default": []
-  },
-  "whitelist": {
-    "description": "只在哪些群生效",
-    "hint": "填群号。留空表示所有群都生效。",
-    "type": "list",
-    "default": []
-  },
-  "blacklist": {
-    "description": "哪些群不生效",
-    "hint": "填群号，优先级高于白名单。",
+    "description": "直接放行的前缀（旧键兼容）",
+    "invisible": true,
     "type": "list",
     "default": []
   },
   "block_words": {
-    "description": "安全层：屏蔽词",
-    "hint": "消息命中就完全不动（连判断都不做）。",
+    "description": "安全层：屏蔽词（旧键兼容）",
+    "invisible": true,
     "type": "list",
     "default": []
   },
   "flag_words": {
     "description": "安全层：需要留意的词",
-    "hint": "命中会记进判定流水，方便回头翻。",
+    "invisible": true,
     "type": "list",
     "default": []
   },
   "block_regex": {
     "description": "安全层：屏蔽正则",
-    "hint": "进阶用，正则匹配到就拦下。",
+    "invisible": true,
     "type": "list",
     "default": []
   },
   "max_text_length": {
     "description": "安全层：消息长度上限",
-    "hint": "超过就当垃圾消息拦掉，默认 2000。",
+    "invisible": true,
     "type": "int",
     "default": 2000
   },
   "release": {
     "description": "一批里放行几条",
-    "hint": "latest = 一批里只放行最新那条，更早的几句折成背景带上；all = 每条各自放行。默认 latest。",
+    "invisible": true,
     "type": "string",
     "default": "latest"
   },
   "fail_mode": {
-    "description": "判断失败时怎么办",
-    "hint": "block = 当作不值得回（安静）；pass = 放行交给主人格。默认 block。",
+    "description": "判断失败时怎么办（旧键兼容）",
+    "invisible": true,
     "type": "string",
     "default": "block"
   },
-  "image_policy": {
-    "description": "群里裸发图片怎么办",
-    "hint": "只管「只发了图、一个字都没写」的消息（图配文一律走原路）。维持现状：照旧当没文本丢掉，不理；她刚说过话才接（默认）：她 5 分钟内确实在群里发过言，就放这条图过去；只认指向她的：只有 @她 / 引用她才放（宿主通常在她被 @ 时早就放行了，这档基本等于关）；裸图都放：范围内只要有图就放；交给判断：把这条图当一句话交给判断模型打分（会花钱）。填错值按「维持现状」处理。",
-    "obvious_hint": true,
-    "type": "string",
-    "default": "after_her_turn",
-    "options": [
-      "off",
-      "after_her_turn",
-      "reply_or_at",
-      "direct",
-      "judge"
-    ],
-    "labels": [
-      "维持现状（不理）",
-      "她刚说过话才接（默认）",
-      "只认指向她的（@ / 引用）",
-      "范围内裸图都放",
-      "交给判断模型"
-    ]
-  },
   "image_after_her_turn_seconds": {
     "description": "「她刚说过话」算多久内（秒）",
-    "hint": "只有上面选了「她刚说过话才接」才有用。她最近一次发言在这个时间窗内，才算接得上话。默认 300（5 分钟）。",
+    "invisible": true,
     "type": "int",
     "default": 300
   },
   "image_pass_cooldown_seconds": {
     "description": "两次放行最短间隔（秒）",
-    "hint": "同一个群两次放行裸图之间至少隔这么久，免得一群人连发图把她刷出来。默认 300（5 分钟）。填 0 = 不设间隔。",
+    "invisible": true,
     "type": "int",
     "default": 300
   },
   "image_pass_max_per_hour": {
     "description": "每小时最多放行几次",
-    "hint": "同一个群每小时最多因为裸图放行几次。默认 12。填 0 = 一次都不放。重启后计数清零。",
+    "invisible": true,
     "type": "int",
     "default": 12
   },
   "cache": {
     "description": "复用判断结果",
-    "hint": "同一条消息（同群同文本）在缓存期内直接复用上次的判断，不重复花钱。",
+    "invisible": true,
     "type": "bool",
     "default": true
   },
   "cache_ttl": {
     "description": "缓存有效期（秒）",
-    "hint": "默认 300。",
+    "invisible": true,
     "type": "int",
     "default": 300
   },
   "cache_cap": {
     "description": "缓存条数上限",
-    "hint": "默认 2000，超出清掉一半。",
+    "invisible": true,
     "type": "int",
     "default": 2000
   },
   "json_mode": {
     "description": "要求模型输出 JSON 模式",
-    "hint": "支持的 Provider 上更稳；不支持会自动降级重试。",
+    "invisible": true,
     "type": "bool",
     "default": true
   },
   "temperature": {
     "description": "判断温度",
-    "hint": "判断任务要稳定，建议 0~0.2。默认 0.1。",
+    "invisible": true,
     "type": "float",
     "default": 0.1
   },
   "max_tokens": {
     "description": "判断输出上限",
-    "hint": "只输出分数，80~120 够用。默认 120。",
+    "invisible": true,
     "type": "int",
-    "default": 120
+    "default": 160
   },
   "concurrency": {
     "description": "同时判断几批",
-    "hint": "默认 4。多个群同时到期时，最多这么多批的模型调用同时在跑。",
+    "invisible": true,
     "type": "int",
     "default": 4
   },
   "judge_timeout": {
     "description": "判断超时（秒）",
-    "hint": "判断模型多少秒不回话就算失败（按「判断失败时怎么办」处理）。默认 30。并发满了、在排队等判断槽位的时间也算在这里面。",
+    "invisible": true,
     "type": "float",
     "default": 30
   },
   "web_enabled": {
     "description": "启用网页看板",
-    "hint": "插件详情页里的「意图路由看板」。",
+    "invisible": true,
     "type": "bool",
     "default": true
   },
   "debug": {
-    "description": "调试日志",
-    "hint": "把每次判断的输入输出写进 AstrBot 日志（含群聊内容，注意隐私）。",
+    "description": "调试日志（旧键兼容）",
+    "invisible": true,
     "type": "bool",
     "default": false
   }

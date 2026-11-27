@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -207,19 +208,51 @@ class JudgeCache:
         self._items.clear()
 
 
+def format_history_lines(snapshot: dict[str, Any]) -> list[str]:
+    """把结构化上下文压成紧凑可读的行，去掉内部元数据以节省 50%+ 输入 Token。"""
+
+    if not isinstance(snapshot, dict):
+        return []
+    coverage = snapshot.get("coverage") or {}
+    meta = (
+        f"[现场来源={snapshot.get('source', 'local')}"
+        f" 含机器人发言={'是' if coverage.get('continuation_ready') else '否'}"
+        f" 截断={'是' if snapshot.get('truncated') else '否'}]"
+    )
+    lines = [meta]
+    for row in snapshot.get("messages") or []:
+        if not isinstance(row, dict):
+            continue
+        text = clip(str(row.get("text") or ""), 160)
+        if not text:
+            continue
+        try:
+            ts = float(row.get("occurred_at") or 0.0)
+            clock = time.strftime("%H:%M", time.localtime(ts)) if ts > 0 else "--:--"
+        except (TypeError, ValueError, OSError):
+            clock = "--:--"
+        role = "机器人" if row.get("is_bot") else str(row.get("sender_name") or row.get("sender_id") or "群友")
+        reply = row.get("reply_to") or {}
+        target = str(reply.get("sender_id") or "").strip() if isinstance(reply, dict) else ""
+        head = f"[{clock}] {role}" + (f"(回复 {target})" if target else "")
+        lines.append(f"{head}：{text}")
+    return lines
+
+
 class JudgePrompt:
     """路由模型的提示词组装（人设、别名、群规 + 局部上下文）。"""
 
     def __init__(self, settings: Any) -> None:
         self.settings = settings
 
-    def system(self) -> str:
+    def system(self, *, group_rules: str | None = None) -> str:
         aliases = "、".join(self.settings.aliases) or "（没填）"
+        rules = self.settings.group_rules if group_rules is None else group_rules
         text = SYSTEM_TEMPLATE.format(
             bot_name=self.settings.bot_name or "这个机器人",
             bot_aliases=aliases,
             bot_persona=self.settings.bot_persona or "（没填，按普通群友判断）",
-            group_rules=self.settings.group_rules or "（没有特别规定）",
+            group_rules=str(rules or "").strip() or "（没有特别规定）",
         )
         return text + self._anonymous_note()
 

@@ -63,7 +63,7 @@ from .core.decision import (
     decide_reply,
     density_penalty,
 )
-from .core.judge import JudgeCache, JudgePrompt, cache_key, parse_judge_output
+from .core.judge import JudgeCache, JudgePrompt, cache_key, format_history_lines, parse_judge_output
 from .core.provider import MODE_AUTO, WillingnessProvider
 from .core.registry import Registry
 from .core.safety import SafetyLayer
@@ -174,7 +174,7 @@ def _resolve_data_dir(plugin_dir: str) -> str:
     PLUGIN_NAME,
     "exneverbur",
     "智能意图路由：判断群里的消息值不值得让主人格开口回复",
-    "v2.8",
+    "v3.0.0",
 )
 class IntentRouterPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig) -> None:
@@ -217,7 +217,6 @@ class IntentRouterPlugin(Star):
         # ---------------- 运行时状态 ----------------
         self._buffers: dict[str, deque] = {}
         self._buffer_lock = asyncio.Lock()
-        self._history: dict[str, deque] = {}
         # 路由真正管着的会话（「被吞掉的消息」只可能发生在这些会话里），值 = 最后见到消息的时刻
         self._routed_sessions: dict[str, float] = {}
         # 每个会话上一次请求时她已经看到的位置：D4 的背景缺口从这之后算起（见 _context_bridge）
@@ -272,7 +271,7 @@ class IntentRouterPlugin(Star):
         }
         self._register_web_apis()
         logger.info(
-            "intent_router v2 已加载：批量=%s(%d条/%.0fs) 判断模型=%s 主动插嘴=%s",
+            "intent_router v3.0.0 已加载：批量=%s(%d条/%.0fs) 判断模型=%s 主动插嘴=%s",
             "开" if self.settings.enable_batch else "关",
             self.settings.batch_size,
             self.settings.batch_interval,
@@ -347,18 +346,44 @@ class IntentRouterPlugin(Star):
 
     @filter.after_message_sent()
     async def on_bot_message_sent(self, event: AstrMessageEvent) -> None:
-        """发送层钩子：只要有发送动作就算她开口了。
+        """发送层钩子：独立运行时兜底记录真实发言，供密度惩罚与硬熔断统计。
 
-        不去识别是哪个插件发的、也不判断发送成没成功——其他插件不会配合我们，
-        而"她说了话"这件事本身就是密度惩罚最需要的信号。
+        ``ConversationContext`` 仍严格只认协作回执（``cooperative_send``），避免把
+        空事件或发送失败的尝试混进对话现场；但若未接入虚拟世界协作回执、且事件确实
+        带有非空发送结果，这里兜底记一笔 ``speech``，防止独立模式下密度与熔断失效。
         """
 
-        # Host hook marks an attempted send, including failures; do not record it as
-        # confirmed context. Cooperative receipt registration owns speech accounting.
         try:
             event.set_extra("intent_router_send_capture", "attempted/unknown")
+            umo = str(getattr(event, "unified_msg_origin", "") or "")
+            if (
+                umo
+                and not event.get_extra("intent_router_speech_recorded", False)
+                and not self._vm_context_active(umo)
+                and self._event_has_sent_reply(event)
+            ):
+                event.set_extra("intent_router_speech_recorded", True)
+                self.registry.record_speech(umo, trigger_id="send_hook_fallback")
         except Exception as exc:
             logger.debug(f"intent_router: 记录发送尝试失败：{exc}")
+
+    @staticmethod
+    def _event_has_sent_reply(event: Any) -> bool:
+        """判断事件是否确实产生了非空对外回复（排除空事件与被拦截事件）。"""
+
+        if getattr(event, "_has_send_oper", False):
+            return True
+        getter = getattr(event, "get_result", None)
+        result = getter() if callable(getter) else None
+        if result is None:
+            return False
+        chain = getattr(result, "chain", None)
+        if isinstance(chain, list) and len(chain) > 0:
+            return True
+        get_plain = getattr(result, "get_plain_text", None)
+        if callable(get_plain) and str(get_plain() or "").strip():
+            return True
+        return False
 
     def record_sent_context(self, session_id: str, *, send_operation_id: str, text: str, segment_id: str = "0", message_id: str = "", delivery: str = "accepted", sender_id: str = "", sender_name: str = "机器人", occurred_at: float | None = None) -> bool:
         operation = f"{send_operation_id}:{segment_id}"
@@ -506,6 +531,7 @@ class IntentRouterPlugin(Star):
                 yield event.plain_result("只有管理员可以开关意图路由。")
                 return
             self.enable = sub in ("on", "开")
+            self.runtime.save({"enable": self.enable})
             yield event.plain_result("意图路由已" + ("开启" if self.enable else "关闭"))
             return
         if sub in ("good", "bad", "对", "错"):
@@ -557,9 +583,6 @@ class IntentRouterPlugin(Star):
         # 之后无论走哪条分支，都只用 UPDATE 把这一行补完，不会多出第二条。
         row_id = self._log_incoming(event, umo, text)
 
-        if text:
-            self._history_append(umo, text)
-
         # 这个会话归路由管（在生效范围里）：被吞掉的消息只可能发生在这里，
         # 记一笔给 on_llm_request 的现场补齐用（见 _context_bridge）
         if self._in_scope(event):
@@ -572,6 +595,7 @@ class IntentRouterPlugin(Star):
         # 直接指向她 / 命令：规则触发，不过模型
         direct = self._direct_reason(event)
         if direct:
+            self._flush_buffer_on_direct(event, umo)
             self._close_row(row_id, umo, text, "direct", direct)
             return
         if not self._in_scope(event):
@@ -637,17 +661,16 @@ class IntentRouterPlugin(Star):
 
         judge_provider = await self._resolve_judge_provider(umo)
         model_fingerprint = self._provider_fingerprint(judge_provider)
-        key = cache_key(
-            umo,
-            text,
+        key = self._make_cache_key(
+            umo=umo,
+            text=text,
             sender=str(event.get_sender_id() or ""),
             reply_to=self._reply_target_id(event),
-            event_id=event_id,
-            context_fingerprint=context_snapshot["snapshot_version"],
-            prompt_version=self.judge_prompt.system() + str(vars(self.settings)) + model_fingerprint,
+            snapshot=context_snapshot,
+            model_fingerprint=model_fingerprint,
         )
         now = time.time()
-        cached = self.cache.get(key, now)
+        cached = self.cache.get(key, now) if self.settings.enable_cache else None
         if cached is not None:
             self.counters["cache_hits"] += 1
             await self._apply_decision(
@@ -1087,20 +1110,120 @@ class IntentRouterPlugin(Star):
         quoted = self._quoted_name(event)
         return f"{who}（回复 {quoted}）" if quoted else who
 
+    def _group_rules_for(self, umo: str) -> str:
+        """返回该会话生效的群规：优先分群专属覆盖，否则回落插件全局群规。"""
+
+        override = self.effective_store.group_rules.get(str(umo or ""), "")
+        if override:
+            return override
+        return str(self.settings.group_rules or "").strip()
+
+    def _make_cache_key(
+        self,
+        *,
+        umo: str,
+        text: str,
+        sender: str,
+        reply_to: str,
+        snapshot: dict[str, Any] | None,
+        model_fingerprint: str,
+    ) -> str:
+        """读写统一的缓存键：不包含单消息唯一 event_id，让同现场下的复读真正命中缓存。"""
+
+        snap_ver = str((snapshot or {}).get("snapshot_version") or "")
+        rules = self._group_rules_for(umo)
+        return cache_key(
+            umo,
+            text,
+            sender=sender,
+            reply_to=reply_to,
+            event_id="",
+            context_fingerprint=snap_ver,
+            prompt_version=self.judge_prompt.system(group_rules=rules) + model_fingerprint,
+        )
+
+    def _flush_buffer_on_direct(self, event: AstrMessageEvent, umo: str) -> None:
+        """有人直接 @ 她或发唤醒词时，顺手清空同群缓冲并把积压消息折成背景。
+
+        这样既省一次多余的判断模型调用，也避免「先回 @，十几秒后又回头答缓冲里的旧话」。
+        """
+
+        buf = self._buffers.pop(umo, None)
+        self._deadlines.pop(umo, None)
+        if not buf:
+            return
+        drained = list(buf)
+        for item in drained:
+            self.counters["merged"] += 1
+            jid = int(item.get("judgement_id") or 0)
+            if jid:
+                try:
+                    self.storage.mark_merged(jid, "；随后有人直接叫她，并入当次背景")
+                except Exception:
+                    pass
+        if self._vm_context_active(umo):
+            lines = [
+                f"{str(item.get('sender') or '有人')}：{clip(str(item.get('text') or ''), 60)}"
+                for item in drained
+                if str(item.get("text") or "").strip()
+            ][-BURST_LEAD_LINES:]
+            if lines:
+                body = "\n".join(f"- {line}" for line in lines)
+                bg = (
+                    "\n\n【刚刚在叫她之前群里说过的话（别人说的，只作背景）】\n"
+                    f"{body}\n"
+                    "接着这个话头就行，不用单独回应这几句。"
+                )
+                try:
+                    event.set_extra(BACKGROUND_EXTRA, bg)
+                except Exception:
+                    pass
+
+    def _effective_batch_size(self, umo: str, now: float) -> int:
+        """按群近 60 秒活跃度动态缩放有效批上限：冷群小批快判，热群扩批防碎。"""
+
+        base = max(1, int(self.settings.batch_size))
+        if not self.settings.adaptive or base <= 2 or base >= 50:
+            return base
+        recent_rows = self.conversation_context.messages(umo, max_messages=40)
+        recent_60s = sum(
+            1
+            for row in recent_rows
+            if not row.get("is_bot") and (now - float(row.get("occurred_at") or 0.0)) <= 60.0
+        )
+        if recent_60s >= 15:
+            return min(20, max(base, base * 2))
+        if recent_60s >= 8:
+            return min(20, max(base, int(round(base * 1.5))))
+        if recent_60s <= 2:
+            return max(3, base - 2)
+        return base
+
     def _buffer_add(self, umo: str, item: dict[str, Any]) -> None:
         buf = self._buffers.setdefault(umo, deque())
         was_empty = not buf
         buf.append(item)
+        help_mode = self._help_active(umo)
         if was_empty:
-            self._deadlines[umo] = item["ts"] + self._first_wait()
+            wait = min(2.0, self._first_wait()) if help_mode else self._first_wait()
+            self._deadlines[umo] = item["ts"] + wait
         elif self.settings.adaptive:
-            # 群里还在说就往后挪一点，最多挪到首条入队 + batch_interval
-            grew = self._deadlines.get(
-                umo, buf[0]["ts"] + float(self.settings.interval_min)
-            ) + random.uniform(0.0, max(0.0, float(self.settings.interval_step)))
-            self._deadlines[umo] = max(self._deadlines.get(umo, 0.0), min(
-                grew, buf[0]["ts"] + float(self.settings.batch_interval)
-            ))
+            cap = buf[0]["ts"] + float(self.settings.batch_interval)
+            if help_mode:
+                self._deadlines[umo] = min(
+                    self._deadlines.get(umo, item["ts"] + 2.0),
+                    item["ts"] + 2.0,
+                )
+            else:
+                step = max(0.0, float(self.settings.interval_step))
+                if step > 0.0:
+                    # 滑动静默窗（Debounce）：新消息到来只保证停手后留 step 秒观察窗，
+                    # 不再往旧 deadline 上盲目累加，避免连打完短句还要干等十多秒。
+                    quiet = item["ts"] + random.uniform(step * 0.5, step)
+                    self._deadlines[umo] = max(
+                        self._deadlines.get(umo, 0.0),
+                        min(quiet, cap),
+                    )
         while len(buf) > 100:
             buf.popleft()
             self.counters["dropped_overflow"] += 1
@@ -1127,7 +1250,7 @@ class IntentRouterPlugin(Star):
                 for umo, buf in list(self._buffers.items()):
                     if not buf:
                         continue
-                    if len(buf) >= self.settings.batch_size:
+                    if len(buf) >= self._effective_batch_size(umo, now):
                         due.append(umo)
                     elif now - buf[0]["ts"] >= self.settings.batch_interval:
                         due.append(umo)
@@ -1235,7 +1358,8 @@ class IntentRouterPlugin(Star):
                     # 模型漏了这条：当成不值得回，别去打扰主人格
                     verdict = Verdict(idx=index, worth=False)
                     item["verdict"] = verdict
-                    self.cache.set(item["key"], verdict, time.time())
+                    if self.settings.enable_cache:
+                        self.cache.set(item["key"], verdict, time.time())
                     self.counters["blocked"] += 1
                     self._close_row(
                         int(item.get("judgement_id") or 0),
@@ -1246,7 +1370,8 @@ class IntentRouterPlugin(Star):
                     )
                     self._block_event(item["event"])
                     continue
-            self.cache.set(item["key"], verdict, time.time())
+            if self.settings.enable_cache:
+                self.cache.set(item["key"], verdict, time.time())
             # 交接元数据要逐条带上判定（批次里每条各是什么结论）
             item["verdict"] = verdict
             release = await self._apply_decision(
@@ -1325,6 +1450,21 @@ class IntentRouterPlugin(Star):
                 tunable=tunable,
                 directed=bool(verdict.directed),
             )
+            if outcome.decision != REPLY:
+                self.counters["blocked"] += 1
+                self._block_event(event)
+                self._persist(
+                    umo=umo,
+                    text=text,
+                    verdict=verdict,
+                    decision=outcome.decision,
+                    probability=outcome.probability,
+                    reason=outcome.reason,
+                    willing=willing.value,
+                    snapshot=snapshot,
+                    judgement_id=judgement_id,
+                )
+                return None
             # 流水里记的是"这一刻算出来的最终等待"：意愿抖动 / 会话冷却 / 上限都合成过。
             # 真正放行时 _release_entry 会用同一套算法再算一次（冷却那时可能已经走完），
             # 并把实际值补写回这一行（见 _patch_breakdown）。
@@ -1943,9 +2083,15 @@ class IntentRouterPlugin(Star):
         provider = await self._resolve_judge_provider(umo)
         model_fingerprint = self._provider_fingerprint(provider)
         for item in items:
-            item["key"] = cache_key(umo, item["text"], sender=str(item.get("sender_id", "")), reply_to=str(item.get("reply_to", "")), event_id=str(item.get("event_id", "")), context_fingerprint=snapshot["snapshot_version"] + json.dumps([{k: x.get(k) for k in ("event_id", "text", "sender_id", "reply_to", "seq")} for x in items], ensure_ascii=False, sort_keys=True), prompt_version=self.judge_prompt.system() + str(vars(self.settings)) + model_fingerprint)
-        history = [json.dumps(row, ensure_ascii=False, sort_keys=True) for row in snapshot["messages"]]
-        history.insert(0, json.dumps({"source": snapshot["source"], "coverage": snapshot["coverage"], "truncated": snapshot["truncated"]}, ensure_ascii=False))
+            item["key"] = self._make_cache_key(
+                umo=umo,
+                text=item["text"],
+                sender=str(item.get("sender_id", "")),
+                reply_to=str(item.get("reply_to", "")),
+                snapshot=snapshot,
+                model_fingerprint=model_fingerprint,
+            )
+        history = format_history_lines(snapshot)
         payload = [
             {
                 "idx": index,
@@ -1956,9 +2102,15 @@ class IntentRouterPlugin(Star):
             }
             for index, item in enumerate(items, start=1)
         ]
-        system_prompt = self.judge_prompt.system()
+        system_prompt = self.judge_prompt.system(group_rules=self._group_rules_for(umo))
         user_prompt = self.judge_prompt.user(payload, history)
-        raw, error = await self._call_judge(system_prompt, user_prompt, umo, provider_snapshot=provider)
+        raw, error = await self._call_judge(
+            system_prompt,
+            user_prompt,
+            umo,
+            provider_snapshot=provider,
+            batch_size=len(items),
+        )
         self.counters["judge_calls"] += 1
         self.counters["judged"] += len(items)
         if error or not raw:
@@ -1993,7 +2145,13 @@ class IntentRouterPlugin(Star):
         return hashlib.sha256(json.dumps(values, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
     async def _call_judge(
-        self, system_prompt: str, user_prompt: str, umo: str, *, provider_snapshot: Any = None
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        umo: str,
+        *,
+        provider_snapshot: Any = None,
+        batch_size: int = 1,
     ) -> tuple[str, str]:
         """调用判断模型，返回 ``(原始文本, 错误说明)``。"""
 
@@ -2001,9 +2159,14 @@ class IntentRouterPlugin(Star):
         if provider is None:
             return "", "没有可用的判断模型"
 
+        # 按批大小动态放宽输出上限：单条结构化 JSON 约 70~95 tokens，防止多条合判被腰斩
+        effective_max_tokens = min(
+            2048,
+            max(int(self.settings.max_tokens), 96 * max(1, int(batch_size)) + 48),
+        )
         kwargs: dict[str, Any] = {
             "temperature": max(0.0, min(0.3, float(self.settings.temperature))),
-            "max_tokens": int(self.settings.max_tokens),
+            "max_tokens": effective_max_tokens,
         }
         if self.settings.json_mode:
             kwargs["response_format"] = {"type": "json_object"}
@@ -2120,17 +2283,6 @@ class IntentRouterPlugin(Star):
                 )
         return ""
 
-    def _history_append(self, umo: str, text: str) -> None:
-        history = self._history.setdefault(umo, deque(maxlen=40))
-        history.append((time.time(), clip(text, 200)))
-
-    def _history_lines(self, umo: str) -> list[str]:
-        """最近群聊（给判断模型当局部上下文），按时间正序。"""
-
-        if self.settings.context_len <= 0:
-            return []
-        history = list(self._history.get(umo, []))[-self.settings.context_len :]
-        return [f"{time.strftime('%H:%M', time.localtime(ts))} {text}" for ts, text in history]
     def _virtual_world_plugin(self) -> Any:
         """在同一个 AstrBot 进程里找「虚拟世界」插件实例（没装返回 None）。"""
 
@@ -2328,13 +2480,17 @@ class IntentRouterPlugin(Star):
         return json_response({"ok": bool(ok)})
 
     def _params_response(self):
-        return {"params": self._param_dict(), "settings": {k: getattr(self.settings, k) for k in WAIT_FIELDS},
-                "presets": describe(self.settings, self.tunable),
-                "message": "已生效；已排队任务按原时刻完成"}
+        return {
+            "params": self._param_dict(),
+            "settings": {k: getattr(self.settings, k) for k in WAIT_FIELDS},
+            "presets": describe(self.settings, self.tunable),
+            "group_rules": dict(self.effective_store.group_rules),
+            "message": "已生效；已排队任务按原时刻完成",
+        }
 
-    def _update_params(self, incoming):
-        settings, tunable = validate(self.settings, self.tunable, incoming)
-        self.effective_store.save(settings, tunable, incoming)
+    def _update_params(self, incoming, *, group_rules: dict[str, str] | None = None):
+        settings, tunable = validate(self.settings, self.tunable, incoming or {})
+        self.effective_store.save(settings, tunable, incoming or {}, group_rules=group_rules)
         self.settings, self.tunable = settings, tunable
         self.registry.set_tunable(tunable)
         self.provider.set_tunable(tunable)
@@ -2345,17 +2501,24 @@ class IntentRouterPlugin(Star):
         if request.method == "POST" or str(request.query.get("_method", "")).upper() == "POST":
             payload = await request.json(default={}) or {}
             try:
+                group_rules = payload.get("group_rules")
+                if group_rules is not None and not isinstance(group_rules, dict):
+                    return error_response("group_rules 必须是对象")
                 if payload.get("reset"):
                     from dataclasses import asdict
                     incoming = asdict(Tunable())
                 elif "preset" in payload:
                     preset = payload["preset"]
                     incoming = expand(preset.get("group"), preset.get("level"))
-                else:
+                elif "params" in payload:
                     incoming = payload.get("params")
                     if not isinstance(incoming, dict):
                         return error_response("params 必须是对象")
-                self._update_params(incoming)
+                elif group_rules is not None:
+                    incoming = {}
+                else:
+                    return error_response("params 必须是对象")
+                self._update_params(incoming, group_rules=group_rules)
             except (ValueError, TypeError, AttributeError, OverflowError, OSError) as exc:
                 return error_response(str(exc))
             logger.info("intent_router: 看板更新了核心参数")

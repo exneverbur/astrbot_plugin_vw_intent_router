@@ -8,27 +8,33 @@
   </head>
   <body>
     <div class="shell">
-      <header class="bar">
-        <div class="brand">
-          <h1>意图路由看板</h1>
+      <header class="topbar">
+        <div class="topbar-left">
+          <h1>意图路由</h1>
           <span id="health-pill" class="pill">读取中…</span>
+          <div class="top-switches">
+            <label class="toggle" title="关闭后不监听消息，群聊按 AstrBot 原方式运作">
+              <input type="checkbox" id="enable-toggle" />
+              <span class="toggle-track"><i></i></span>
+              <span class="toggle-label">路由启用</span>
+            </label>
+            <label class="toggle" title="没叫她但遇到好梗时，允许极低概率插一句">
+              <input type="checkbox" id="proactive-toggle" />
+              <span class="toggle-track"><i></i></span>
+              <span class="toggle-label">主动插梗</span>
+            </label>
+          </div>
         </div>
-        <div class="bar-tools">
-          <label class="ctl">
-            <span>会话</span>
-            <select id="session"></select>
-          </label>
-          <label class="ctl">
-            <span>窗口</span>
-            <select id="window">
-              <option value="86400">近 24 小时</option>
-              <option value="259200">近 3 天</option>
-              <option value="604800" selected>近 7 天</option>
-              <option value="2592000">近 30 天</option>
-            </select>
-          </label>
+        <div class="topbar-right">
+          <select id="session" class="compact-select" aria-label="选择会话"></select>
+          <select id="window" class="compact-select" aria-label="时间窗口">
+            <option value="86400">近 24 小时</option>
+            <option value="259200">近 3 天</option>
+            <option value="604800" selected>近 7 天</option>
+            <option value="2592000">近 30 天</option>
+          </select>
           <button id="theme-toggle" class="icon-btn" type="button" title="切换深浅色" aria-label="切换深浅色">
-            ◐
+            ☾
           </button>
           <button id="refresh" class="primary" type="button">刷新</button>
         </div>
@@ -36,54 +42,89 @@
 
       <nav class="tabs" role="tablist" aria-label="看板分区">
         <button class="tab is-active" role="tab" type="button" data-tab="board" aria-selected="true">
-          看板
+          看板与流水
         </button>
         <button class="tab" role="tab" type="button" data-tab="params" aria-selected="false">
-          参数<span id="tab-dirty" class="dot hidden" title="有未保存的修改"></span>
+          手感与群规<span id="tab-dirty" class="dot hidden" title="有未保存的修改"></span>
         </button>
-        <button class="tab" role="tab" type="button" data-tab="data" aria-selected="false">数据</button>
+        <button class="tab" role="tab" type="button" data-tab="data" aria-selected="false">
+          数据与体检
+        </button>
+        <span class="spacer"></span>
+        <span id="updated-at" class="faint"></span>
       </nav>
 
-      <section id="pane-board" class="pane" role="tabpanel" aria-label="看板">
-        <div class="row wrap switches">
-          <label class="switch">
-            <input type="checkbox" id="enable-toggle" />
-            <span>插件启用</span>
-          </label>
-          <label class="switch">
-            <input type="checkbox" id="proactive-toggle" />
-            <span>主动插嘴</span>
-          </label>
-          <span class="spacer"></span>
-          <span id="updated-at" class="faint"></span>
+      <!-- 停用或异常时才浮出横幅 -->
+      <div class="banner hidden" id="paused-banner">
+        <span>插件当前已停用，以下仅展示历史记录，不会再产生新判定。</span>
+        <button id="paused-enable" class="primary" type="button">立即启用</button>
+      </div>
+      <div class="banner warn-banner hidden" id="alert-banner"></div>
+      <p id="status-line" class="sr-only" aria-live="polite"></p>
+
+      <!-- ======================== Tab 1: 看板与流水 ======================== -->
+      <section id="pane-board" class="pane" role="tabpanel" aria-label="看板与流水">
+        <div class="kpi-strip">
+          <div id="cards" class="kpis"></div>
+          <div class="cost-line">
+            <div id="cost-mini" class="mini"></div>
+            <details class="sys-details">
+              <summary>系统详情</summary>
+              <div id="facts" class="facts"></div>
+            </details>
+          </div>
         </div>
-        <p class="banner hidden" id="paused-banner">
-          插件现在是停用状态：下面都是历史记录，不会再有新的判定。
-          <button id="paused-enable" class="primary" type="button">现在启用</button>
-        </p>
 
-        <!-- 一行一条事实，异常才上色；同一句话也给读屏和脚本留一份纯文本 -->
-        <div id="facts" class="facts"></div>
-        <p id="status-line" class="sr-only" aria-live="polite"></p>
-
-        <div id="cards" class="kpis"></div>
+        <div class="card flow-card">
+          <div class="card-head flow-head">
+            <div class="flow-title">
+              <h2>判定流水</h2>
+              <span class="faint" id="judgement-note"></span>
+            </div>
+            <div class="flow-tools">
+              <input
+                id="search-input"
+                type="text"
+                class="search-input"
+                placeholder="搜消息正文 / 说话人 / 理由…"
+                aria-label="搜索判定流水"
+              />
+            </div>
+          </div>
+          <div id="filters" class="filters" role="group" aria-label="筛选判定流水"></div>
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr>
+                  <th class="col-time">时间</th>
+                  <th class="col-session">会话</th>
+                  <th class="col-text">说话人与内容</th>
+                  <th class="col-decision">决策</th>
+                  <th class="col-score">核心分数</th>
+                  <th class="col-mark">标记</th>
+                </tr>
+              </thead>
+              <tbody id="judgement-body"></tbody>
+            </table>
+          </div>
+          <p class="table-foot faint" id="table-note"></p>
+        </div>
 
         <div class="split">
           <div class="card now-card">
             <div class="card-head">
-              <h2>此刻</h2>
-              <span class="faint">最近一条判定时的状态</span>
+              <h2>此刻状态</h2>
+              <span class="faint">最近一条判定快照</span>
             </div>
             <div id="now-body" class="now-body"></div>
           </div>
           <div class="card">
             <div class="card-head">
-              <h2>她的回复意愿分布</h2>
+              <h2>回复意愿分布</h2>
               <span class="faint" id="willingness-note"></span>
             </div>
             <p class="hint">
-              意愿来自「虚拟世界」时就是她当时的综合回复意愿，没装则是固定值。低于<b>回复线</b>只排队晚点回，
-              低于<b>插话线</b>就不许主动插嘴。
+              低于<b>回复线</b>少接普通闲话（点名照常回），低于<b>插话线</b>不主动插嘴。
             </p>
             <div id="willingness-chart" class="chart"></div>
           </div>
@@ -92,82 +133,91 @@
               <h2>密度惩罚分布</h2>
               <span class="faint" id="penalty-note"></span>
             </div>
-            <p class="hint">
-              乘在概率上的系数：越接近 1 表示「她最近说得不多，可以放心开口」，被压到很低说明话太密了。
-            </p>
+            <p class="hint">越接近 1 越宽松，越接近 0 表示她最近话太密正在自动收敛。</p>
             <div id="penalty-chart" class="chart"></div>
           </div>
         </div>
-
-        <div class="card">
-          <div class="card-head">
-            <h2>判定流水</h2>
-            <span class="faint" id="judgement-note"></span>
-          </div>
-          <p class="hint">
-            每条进入路由的消息都会留一行：分数、概率分解、最终决策。觉得判错就点该行的 👍 / 👎，
-            统计里的「误触发」就是这么攒出来的；点行本身可以展开理由和全部分数。
-          </p>
-          <div id="filters" class="filters" role="group" aria-label="筛选判定流水"></div>
-          <div class="table-wrap">
-            <table class="table">
-              <thead>
-                <tr>
-                  <th class="col-time">时间</th>
-                  <th class="col-session">会话</th>
-                  <th class="col-text">内容</th>
-                  <th class="col-decision">决策</th>
-                  <th class="col-score">分数</th>
-                  <th class="col-mark">标记</th>
-                </tr>
-              </thead>
-              <tbody id="judgement-body"></tbody>
-            </table>
-          </div>
-          <p class="hint" id="table-note"></p>
-        </div>
       </section>
 
-      <section id="pane-params" class="pane hidden" role="tabpanel" aria-label="参数">
+      <!-- ======================== Tab 2: 手感与群规 ======================== -->
+      <section id="pane-params" class="pane hidden" role="tabpanel" aria-label="手感与群规">
+        <div class="scene-bar">
+          <div class="scene-head">
+            <div>
+              <h2>一键场景模式</h2>
+              <p class="hint">选一个最接近当前群氛围的模式，再按需微调下面某一组档位。</p>
+            </div>
+            <button id="params-reset" class="ghost" type="button">全部恢复默认</button>
+          </div>
+          <div id="scene-cards" class="scene-grid"></div>
+        </div>
+
+        <div id="knobs-form" class="knobs"></div>
+
+        <div class="card group-rules-card" id="group-rules-card">
+          <div class="card-head">
+            <h2>分群专属群规（可选）</h2>
+            <span class="faint">按群覆盖默认群规，清空保存即恢复沿用全局配置</span>
+          </div>
+          <div class="group-rule-layout">
+            <div class="group-rule-side">
+              <label class="field-name" for="group-rule-session">选择群聊</label>
+              <select id="group-rule-session"></select>
+              <div class="row" style="margin-top: 8px;">
+                <button id="group-rule-save" class="primary" type="button">保存该群群规</button>
+                <button id="group-rule-clear" class="ghost" type="button">恢复默认</button>
+              </div>
+            </div>
+            <div class="group-rule-main">
+              <textarea
+                id="group-rule-text"
+                rows="3"
+                placeholder="例如：这是技术答疑群，只接代码报错与工具求助，不参与闲聊水群"
+              ></textarea>
+            </div>
+          </div>
+        </div>
+
+        <details id="advanced-card" class="card advanced hidden">
+          <summary>
+            <span>开发者参数明细</span>
+            <span class="faint">仅地址带 ?dev=1 时显示</span>
+          </summary>
+          <div id="params-form"></div>
+        </details>
+
+        <!-- 吸底浮动保存栏：仅在产生修改时高亮突出 -->
         <div class="savebar" id="savebar">
           <span id="dirty-line" class="dirty-line">没有未保存的修改</span>
           <div class="row">
             <button id="params-cancel" class="ghost" type="button">取消修改</button>
-            <button id="params-reset" class="ghost" type="button">五滑块恢复默认</button>
             <button id="params-save" class="primary" type="button">保存参数</button>
           </div>
         </div>
-        <p class="hint">
-          改完点保存立刻生效，不用回 AstrBot 面板重载插件；改动存进 <code>overrides.json</code>，
-          实际生效值另存一份 <code>handfeel-v1.json</code>（首次保存时备份旧配置）。每个参数后面的 <b>?</b> 上停一下（或按 Tab 聚焦）就有说明：它管什么、调大调小会怎样。
-          五档模板第 3 档为当前默认；模板只改本组字段，不改独立开关，已排队任务按原时刻完成。
-        </p>
-        <div id="knobs-form" class="knobs"></div>
-        <details class="card advanced">
-          <summary>
-            <span>参数明细 / 高级设置</span>
-            <span class="faint">批次等待、上下文、模型门限、时间衰减、熔断、保留天数…</span>
-          </summary>
-          <div id="params-form"></div>
-        </details>
       </section>
 
-      <section id="pane-data" class="pane hidden" role="tabpanel" aria-label="数据">
-        <div class="card">
-          <h2>库里的记录</h2>
-          <p class="hint" id="data-line"></p>
-          <div class="row">
-            <button id="data-export" class="ghost" type="button">导出 JSON</button>
-            <button id="data-prune" class="ghost" type="button">按保留天数清理</button>
-            <button id="data-clear" class="danger" type="button">清空全部记录</button>
+      <!-- ======================== Tab 3: 数据与体检 ======================== -->
+      <section id="pane-data" class="pane hidden" role="tabpanel" aria-label="数据与体检">
+        <div class="split-2">
+          <div class="card">
+            <div class="card-head">
+              <h2>数据库管理</h2>
+              <span class="faint">router.db</span>
+            </div>
+            <p class="hint" id="data-line">读取中…</p>
+            <div class="row wrap">
+              <button id="data-export" class="primary" type="button">导出 JSON</button>
+              <button id="data-prune" class="ghost" type="button">按保留天数清理</button>
+              <button id="data-clear" class="danger" type="button">清空全部记录</button>
+            </div>
           </div>
-        </div>
-        <div class="card">
-          <h2>记录保留多久</h2>
-          <p class="hint">
-            她在群里说过的话和判定流水都存在 <code>router.db</code>，插件启动时清掉过期的。
-            想改天数去「参数 → 高级设置 → 记录」；上面的分布图只统计所选窗口内的数据。
-          </p>
+          <div class="card">
+            <div class="card-head">
+              <h2>运行体检</h2>
+              <span class="faint">实时运行时快照</span>
+            </div>
+            <div id="health-grid" class="health-grid"></div>
+          </div>
         </div>
       </section>
     </div>

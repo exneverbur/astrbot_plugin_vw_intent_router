@@ -13,13 +13,13 @@ from .config import Settings, Tunable
 
 PRESET_VERSION = 1
 GROUPS = {
-    "wait": {"title": "判断等待", "names": ["快判", "稍快", "当前默认", "多等", "慢判"], "values": {
-        "interval_min": [1, 3, 5, 8, 12], "interval_step": [2, 4, 8, 10, 15], "batch_interval": [10, 20, 30, 45, 60]}},
-    "reply": {"title": "回复节奏", "names": ["紧凑", "稍快", "当前默认", "慢回", "很慢"], "values": {
-        "reply_cooldown_seconds": [0, 20, 60, 90, 120], "reply_queue_delay": [0, 10, 30, 45, 60], "reply_delay_max_seconds": [5, 30, 90, 120, 180]}},
-    "proactive": {"title": "主动插话", "names": ["很少", "少", "当前默认", "偶尔", "较积极"], "values": {
+    "wait": {"title": "攒话等待", "names": ["快判", "稍快", "当前默认", "多等", "慢判"], "values": {
+        "interval_min": [1, 2, 3, 5, 8], "interval_step": [2, 3, 4, 6, 8], "batch_interval": [10, 15, 20, 30, 45]}},
+    "reply": {"title": "接话间隔", "names": ["紧凑", "稍快", "当前默认", "慢回", "很慢"], "values": {
+        "reply_cooldown_seconds": [0, 20, 60, 90, 120], "reply_min_gap_jitter_seconds": [0.0, 0.0, 0.0, 1.5, 3.0], "reply_delay_max_seconds": [5, 30, 90, 120, 180]}},
+    "proactive": {"title": "主动插梗", "names": ["很少", "少", "当前默认", "偶尔", "较积极"], "values": {
         "base_p": [.005, .01, .02, .04, .08], "hard_cap": [.02, .04, .08, .10, .15], "rare_threshold": [.95, .90, .85, .80, .75], "confidence_threshold": [.97, .95, .90, .87, .85]}},
-    "density": {"title": "说多后收敛", "names": ["轻", "较轻", "当前默认", "较强", "强"], "values": {
+    "density": {"title": "话多收敛", "names": ["轻", "较轻", "当前默认", "较强", "强"], "values": {
         "penalty_base": [.8, .65, .5, .4, .3], "load_penalty_floor": [.5, .35, .2, .15, .1], "load_penalty_slope": [1, 1.5, 2, 2.5, 3],
         "half_life_short": [2, 3.5, 5, 7.5, 10], "half_life_mid": [10, 20, 30, 45, 60], "half_life_long": [120, 240, 360, 540, 720],
         "breaker_short_count": [6, 4, 2, 2, 1], "breaker_mid_count": [15, 10, 5, 4, 3], "breaker_long_count": [36, 24, 12, 9, 6]}},
@@ -73,6 +73,7 @@ class EffectiveStore:
     def __init__(self, path: Path, legacy: Path):
         self.path, self.legacy = Path(path), Path(legacy)
         self.settings_patch = {}
+        self.group_rules: dict[str, str] = {}
         self.load_error = ""
 
     def load(self, settings: Settings, tunable: Tunable) -> tuple[Settings, Tunable]:
@@ -92,24 +93,42 @@ class EffectiveStore:
                         raise ValueError(key + " 必须为布尔值")
                 elif isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
                     raise ValueError(key + " 必须为有限数字")
+            raw_rules = raw.get("group_rules", {})
+            if isinstance(raw_rules, dict):
+                self.group_rules = {
+                    str(k): str(v).strip()[:1000]
+                    for k, v in raw_rules.items()
+                    if str(k).strip() and str(v or "").strip()
+                }
             self.settings_patch = saved
             return wait, replace(tunable, **values).normalized()
         except (OSError, ValueError, TypeError, OverflowError) as exc:
             self.load_error = str(exc)
             return settings, tunable
 
-    def save(self, settings: Settings, tunable: Tunable, incoming: dict | None = None) -> None:
+    def save(self, settings: Settings, tunable: Tunable, incoming: dict | None = None, *, group_rules: dict[str, str] | None = None) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         backup = self.legacy.with_name("overrides.pre-handfeel-v1.json")
         if self.legacy.exists() and not backup.exists():
             shutil.copy2(self.legacy, backup)
         patch = {**self.settings_patch, **{k: getattr(settings, k) for k in (incoming or {}) if k in WAIT_FIELDS}}
+        next_rules = dict(self.group_rules)
+        if isinstance(group_rules, dict):
+            for k, v in group_rules.items():
+                key = str(k).strip()
+                if not key:
+                    continue
+                val = str(v or "").strip()[:1000]
+                if val:
+                    next_rules[key] = val
+                else:
+                    next_rules.pop(key, None)
         if self.load_error and self.path.exists():
             corrupt_backup = self.path.with_suffix(".invalid-backup.json")
             if not corrupt_backup.exists():
                 shutil.copy2(self.path, corrupt_backup)
         raw = {"preset_version": PRESET_VERSION, "positions": {k: v["level"] for k, v in describe(settings, tunable)["groups"].items()},
-               "settings": patch, "tunable": asdict(tunable)}
+               "settings": patch, "tunable": asdict(tunable), "group_rules": next_rules}
         fd, name = tempfile.mkstemp(prefix=self.path.name + ".", suffix=".tmp", dir=self.path.parent)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
@@ -118,6 +137,7 @@ class EffectiveStore:
                 os.fsync(stream.fileno())
             os.replace(name, self.path)
             self.settings_patch = patch
+            self.group_rules = next_rules
             self.load_error = ""
         finally:
             if os.path.exists(name):
