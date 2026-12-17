@@ -174,7 +174,7 @@ def _resolve_data_dir(plugin_dir: str) -> str:
     PLUGIN_NAME,
     "exneverbur",
     "智能意图路由：判断群里的消息值不值得让主人格开口回复",
-    "v3.0.0",
+    "4.0.0",
 )
 class IntentRouterPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig) -> None:
@@ -271,7 +271,7 @@ class IntentRouterPlugin(Star):
         }
         self._register_web_apis()
         logger.info(
-            "intent_router v3.0.0 已加载：批量=%s(%d条/%.0fs) 判断模型=%s 主动插嘴=%s",
+            "intent_router v4.0.0 已加载：批量=%s(%d条/%.0fs) 判断模型=%s 主动插嘴=%s",
             "开" if self.settings.enable_batch else "关",
             self.settings.batch_size,
             self.settings.batch_interval,

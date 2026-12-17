@@ -16,7 +16,7 @@ from typing import Any
 from .decision import Verdict
 from .textutil import clip
 
-JSON_BLOCK_RE = re.compile(r"\{.*\}", re.DOTALL)
+JSON_START_RE = re.compile(r"[\[{]")
 
 SYSTEM_TEMPLATE = """你是群聊机器人的“意图路由分类器”，不是聊天助手。
 你的唯一任务：判断当前群聊消息是否值得让主模型介入回复，并输出结构化评分。
@@ -115,17 +115,23 @@ def parse_judge_output(raw: str) -> dict[int, Verdict]:
     text = str(raw or "").strip()
     if not text:
         return {}
-    if text.startswith("```"):
-        text = text.strip("`")
-        if "{" in text:
-            text = text[text.find("{") :]
-    block = JSON_BLOCK_RE.search(text)
-    if block:
-        text = block.group(0)
+    if text.startswith("```") and text.endswith("```"):
+        text = text[3:-3].strip()
+        if text[:4].lower() == "json":
+            text = text[4:].lstrip()
     try:
         payload = json.loads(text)
-    except (TypeError, ValueError):
-        return {}
+    except (ValueError, RecursionError):
+        # 兼容前后说明，只读最外层的一个完整容器。损坏的数组不能拆成单条判决。
+        start = JSON_START_RE.search(text)
+        if not start:
+            return {}
+        try:
+            payload, end = json.JSONDecoder().raw_decode(text, start.start())
+        except (ValueError, RecursionError):
+            return {}
+        if any(c in text[end:] for c in "[]{}"):
+            return {}
     if isinstance(payload, dict):
         items = payload.get("items")
         if items is None and "worth" in payload:
