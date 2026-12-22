@@ -2034,6 +2034,15 @@ class IntentRouterPlugin(Star):
                 new_event.clear_result()
             if hasattr(new_event, "_has_send_oper"):
                 new_event._has_send_oper = False
+            # AstrBot v4.30+ 的 WakingCheckStage 改为读取 event.is_wake 决定是否跳过 At/唤醒检测；
+            # 原消息第一次经过时因命中群聊监听 handler 已被标成 is_wake=True（但 is_at_or_wake_command=False），
+            # 重注入前必须重置，否则新版会跳过下面补进去的 At(self_id)，导致 ProcessStage 不触发 LLM 回复。
+            if hasattr(new_event, "is_wake"):
+                new_event.is_wake = False
+            if hasattr(new_event, "is_at_or_wake_command"):
+                new_event.is_at_or_wake_command = False
+            if hasattr(new_event, "call_llm"):
+                new_event.call_llm = False
             new_event._extras = dict(getattr(event, "_extras", {}) or {})
             message_obj = getattr(new_event, "message_obj", None)
             chain = getattr(message_obj, "message", None)
